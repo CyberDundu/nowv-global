@@ -2,6 +2,7 @@ import os
 import io
 import json
 import wave
+import zipfile
 import uuid
 import html
 import secrets
@@ -292,10 +293,12 @@ def render_reaction_controls(
     current_user_id: str,
 ) -> None:
     rows = reactions_by_message.get(str(message_id), [])
+
     counts = {
         emoji: sum(1 for row in rows if row.get("emoji") == emoji)
         for emoji in NOWV_REACTION_EMOJIS
     }
+
     selected = next(
         (
             row.get("emoji")
@@ -305,32 +308,56 @@ def render_reaction_controls(
         None,
     )
 
-    columns = st.columns(6)
-    for column, emoji in zip(columns, NOWV_REACTION_EMOJIS):
-        label = f"{emoji} {counts[emoji]}" if counts[emoji] else emoji
-        with column:
-            if st.button(
-                label,
-                key=f"reaction_{chat_type}_{chat_id}_{message_id}_{emoji}",
-                type="primary" if selected == emoji else "secondary",
-                help=(
-                    "Remove your reaction"
-                    if selected == emoji
-                    else f"React with {emoji}"
-                ),
-                use_container_width=True,
-            ):
-                try:
-                    toggle_message_reaction(
-                        chat_type,
-                        chat_id,
-                        message_id,
-                        current_user_id,
-                        emoji,
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not save reaction: {exc}")
+    active_reactions = [
+        (emoji, count)
+        for emoji, count in counts.items()
+        if count > 0
+    ]
+
+    if active_reactions:
+        chips = []
+        for emoji, count in active_reactions:
+            selected_class = " selected" if selected == emoji else ""
+            chips.append(
+                f'<span class="wa-reaction-chip{selected_class}">'
+                f'{emoji} {count}</span>'
+            )
+
+        st.markdown(
+            '<div class="wa-reaction-row">'
+            + "".join(chips)
+            + '</div>',
+            unsafe_allow_html=True,
+        )
+
+    with st.popover(
+        "＋",
+        type="tertiary",
+        help="Add or change your reaction",
+        key=f"reaction_picker_{chat_type}_{chat_id}_{message_id}",
+    ):
+        st.caption("React to this message")
+        columns = st.columns(3)
+
+        for index, emoji in enumerate(NOWV_REACTION_EMOJIS):
+            with columns[index % 3]:
+                if st.button(
+                    emoji,
+                    key=f"reaction_{chat_type}_{chat_id}_{message_id}_{emoji}",
+                    type="primary" if selected == emoji else "secondary",
+                    use_container_width=True,
+                ):
+                    try:
+                        toggle_message_reaction(
+                            chat_type,
+                            chat_id,
+                            message_id,
+                            current_user_id,
+                            emoji,
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Could not save reaction: {exc}")
 
 
 # NOWV ACCOUNTS — PASSWORD SECURITY
@@ -1379,20 +1406,124 @@ ATTACHMENT_TYPES = {
 
 
 def validate_attachment(filename: str, media_bytes: bytes) -> tuple[str, str, str]:
-    """Validate an allowed photo, video or document using its file extension."""
+    """Validate supported attachments using their actual file contents."""
     suffix = Path(filename or "").suffix.lower().lstrip(".")
+
     if suffix not in ATTACHMENT_TYPES:
         raise ValueError(
             "Unsupported file type. Choose a photo, MP4/MOV/WEBM video, "
             "or PDF/Office/TXT/CSV document."
         )
+
     if not media_bytes:
         raise ValueError("The selected file is empty.")
+
     if len(media_bytes) > MAX_MEDIA_BYTES:
         raise ValueError("File exceeds the 50 MB NowV upload limit.")
-    mime_type, kind = ATTACHMENT_TYPES[suffix]
-    return mime_type, kind, suffix
 
+    mime_type, kind = ATTACHMENT_TYPES[suffix]
+
+    # Verify image content rather than trusting the filename.
+    image_formats = {
+        "jpg": "JPEG",
+        "jpeg": "JPEG",
+        "png": "PNG",
+        "webp": "WEBP",
+        "gif": "GIF",
+    }
+
+    if suffix in image_formats:
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(media_bytes)) as image:
+                actual_format = image.format
+                image.verify()
+        except Exception as exc:
+            raise ValueError("The selected image is invalid or corrupted.") from exc
+
+        if actual_format != image_formats[suffix]:
+            raise ValueError(
+                "The file contents do not match the selected image extension."
+            )
+
+    # Verify common video container signatures.
+    elif suffix in ("mp4", "mov"):
+        if len(media_bytes) < 12 or media_bytes[4:8] != b"ftyp":
+            raise ValueError("The selected file is not a valid MP4/MOV video.")
+
+        brand = media_bytes[8:12]
+        if suffix == "mp4" and brand == b"qt  ":
+            raise ValueError("This appears to be a QuickTime MOV file, not MP4.")
+
+    elif suffix == "webm":
+        if not media_bytes.startswith(bytes.fromhex("1A45DFA3")):
+            raise ValueError("The selected file is not a valid WebM video.")
+
+    # Verify PDF signature.
+    elif suffix == "pdf":
+        if not media_bytes.startswith(b"%PDF-"):
+            raise ValueError("The selected file does not contain a valid PDF signature.")
+
+    # Verify modern Microsoft Office ZIP packages.
+    elif suffix in ("docx", "xlsx", "pptx"):
+        required_entries = {
+            "docx": "word/document.xml",
+            "xlsx": "xl/workbook.xml",
+            "pptx": "ppt/presentation.xml",
+        }
+        content_markers = {
+            "docx": "wordprocessingml",
+            "xlsx": "spreadsheetml",
+            "pptx": "presentationml",
+        }
+
+        try:
+            with zipfile.ZipFile(io.BytesIO(media_bytes)) as archive:
+                names = set(archive.namelist())
+
+                if "[Content_Types].xml" not in names:
+                    raise ValueError("Missing Office package content types.")
+
+                if required_entries[suffix] not in names:
+                    raise ValueError("Missing expected Office document content.")
+
+                content_types = archive.read("[Content_Types].xml")
+                if content_markers[suffix].encode() not in content_types.lower():
+                    raise ValueError("Office document type does not match its extension.")
+
+        except (zipfile.BadZipFile, KeyError, OSError) as exc:
+            raise ValueError("The selected Office document is invalid or corrupted.") from exc
+        except ValueError as exc:
+            raise ValueError(
+                "The file contents do not match the selected Office extension."
+            ) from exc
+
+    # Legacy .doc/.xls/.ppt files share the same OLE container signature.
+    elif suffix in ("doc", "xls", "ppt"):
+        ole_signature = bytes.fromhex("D0CF11E0A1B11AE1")
+        if not media_bytes.startswith(ole_signature):
+            raise ValueError(
+                "The selected file does not have a valid legacy Office file signature."
+            )
+
+    # Reject binary files disguised as plain text or CSV.
+    elif suffix in ("txt", "csv"):
+        try:
+            if media_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+                media_bytes.decode("utf-16")
+            else:
+                media_bytes.decode("utf-8-sig")
+
+            if b"\x00" in media_bytes:
+                raise ValueError("Binary content is not accepted as TXT or CSV.")
+
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "The selected TXT/CSV file is not valid supported text."
+            ) from exc
+
+    return mime_type, kind, suffix
 
 def download_media(object_path: str | None) -> bytes | None:
     if not object_path:
@@ -1591,29 +1722,124 @@ def generate_speech_bytes(text: str, language: str) -> bytes | None:
 st.markdown(
     """
     <style>
-    .stApp { background: #0b141a; color: #e9edef; }
+    .stApp {
+        background: #0b1018;
+        color: #f4f6f8;
+    }
+
+    [data-testid="stHeader"] {
+        background: rgba(11, 16, 24, .96);
+    }
+
     .wa-header {
-        background: linear-gradient(135deg, #075e54 0%, #128c7e 100%);
-        padding: 1rem 1.3rem; border-radius: 14px;
-        display: flex; align-items: center; justify-content: space-between;
-        margin-bottom: 1rem; box-shadow: 0 4px 12px rgba(0,0,0,.25);
+        background: linear-gradient(135deg, #151d29 0%, #202936 100%);
+        border: 1px solid rgba(255, 138, 50, .28);
+        border-left: 4px solid #ff8a32;
+        padding: 1rem 1.3rem;
+        border-radius: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 1rem;
+        box-shadow: 0 5px 18px rgba(0, 0, 0, .28);
     }
+
     .wa-bubble-me {
-        background: #005c4b; color: #e9edef; padding: .75rem 1rem;
-        border-radius: 14px 14px 2px 14px; margin: .45rem 0 .45rem 18%;
-        box-shadow: 0 1px 3px rgba(0,0,0,.2); overflow-wrap: anywhere;
+        background: #302219;
+        border: 1px solid rgba(255, 138, 50, .18);
+        color: #f4f6f8;
+        padding: .75rem 1rem;
+        border-radius: 14px 14px 3px 14px;
+        margin: .45rem 0 .45rem 18%;
+        box-shadow: 0 2px 7px rgba(0, 0, 0, .18);
+        overflow-wrap: anywhere;
     }
+
     .wa-bubble-them {
-        background: #202c33; color: #e9edef; padding: .75rem 1rem;
-        border-radius: 14px 14px 14px 2px; margin: .45rem 18% .45rem 0;
-        box-shadow: 0 1px 3px rgba(0,0,0,.2); overflow-wrap: anywhere;
+        background: #19232f;
+        border: 1px solid rgba(255, 255, 255, .055);
+        color: #f4f6f8;
+        padding: .75rem 1rem;
+        border-radius: 14px 14px 14px 3px;
+        margin: .45rem 18% .45rem 0;
+        box-shadow: 0 2px 7px rgba(0, 0, 0, .18);
+        overflow-wrap: anywhere;
     }
-    .wa-meta { font-size: .75rem; color: #aebac1; margin-bottom: .4rem; }
+
+    .wa-meta {
+        font-size: .75rem;
+        color: #aab5c2;
+        margin-bottom: .4rem;
+    }
+
     .wa-trans {
-        margin-top: .4rem; padding-top: .4rem;
-        border-top: 1px solid rgba(255,255,255,.12);
-        color: #8bd5f5; font-weight: 600; overflow-wrap: anywhere;
+        margin-top: .4rem;
+        padding-top: .4rem;
+        border-top: 1px solid rgba(255, 255, 255, .12);
+        color: #ffb36b;
+        font-weight: 600;
+        overflow-wrap: anywhere;
     }
+
+    .wa-reaction-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px;
+        margin: 2px 0 8px 0;
+    }
+
+    .wa-reaction-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 9px;
+        border-radius: 16px;
+        background: #202b38;
+        border: 1px solid rgba(255, 255, 255, .10);
+        color: #f4f6f8;
+        font-size: .82rem;
+        line-height: 1.4;
+    }
+
+    .wa-reaction-chip.selected {
+        background: rgba(255, 138, 50, .14);
+        border-color: #ff8a32;
+    }
+
+    div[data-testid="stChatMessage"] {
+        background: #151e29;
+        border: 1px solid rgba(255, 255, 255, .055);
+        border-radius: 14px;
+        padding: .65rem .8rem;
+        margin-bottom: .55rem;
+    }
+
+    div[data-testid="stChatMessage"] p {
+        color: #f4f6f8;
+    }
+
+    .stButton > button {
+        border-radius: 10px;
+        transition: border-color .15s ease, background .15s ease;
+    }
+
+    .stButton > button[kind="primary"] {
+        background: #e97825;
+        border-color: #e97825;
+        color: #ffffff;
+    }
+
+    .stButton > button[kind="primary"]:hover {
+        background: #ff8a32;
+        border-color: #ff8a32;
+    }
+
+    [data-testid="stPopover"] > button {
+        border-radius: 20px;
+        border: 1px solid rgba(255, 138, 50, .35);
+    }
+
     </style>
     """,
     unsafe_allow_html=True,
@@ -1666,16 +1892,8 @@ st.markdown(
 
 query_room = clean_room_id(st.query_params.get("room", ""))
 
-if not query_room or st.session_state.get("nowv_app_mode") == "Direct Messages":
-    st.markdown("## Welcome to NowV")
-    st.caption("Choose how you want to communicate.")
-
-    app_mode = st.radio(
-        "Messenger",
-        ["Room Messenger", "Direct Messages"],
-        horizontal=True,
-        key="nowv_app_mode",
-    )
+if not query_room:
+    app_mode = "Direct Messages"
 
     if app_mode == "Direct Messages":
         st.markdown("### Your NowV Account")
@@ -1843,519 +2061,521 @@ if not query_room or st.session_state.get("nowv_app_mode") == "Direct Messages":
                         st.session_state["nowv_active_dm"] = thread_id
                         st.rerun()
 
-            render_dm_conversations(current_user["nowv_id"])
+            dm_sidebar, dm_chat = st.columns([0.36, 0.64], gap="small")
+            with dm_sidebar:
+                render_dm_conversations(current_user["nowv_id"])
+            with dm_chat:
+                try:
+                    dm_threads = fetch_dm_threads(current_user["nowv_id"])
+                except Exception as exc:
+                    dm_threads = []
+                    st.error(f"Could not load active conversation: {exc}")
 
-            try:
-                dm_threads = fetch_dm_threads(current_user["nowv_id"])
-            except Exception as exc:
-                dm_threads = []
-                st.error(f"Could not load active conversation: {exc}")
-
-            if dm_threads:
-                active_thread_id = st.session_state.get("nowv_active_dm")
-                active_thread = next(
-                    (
-                        item for item in dm_threads
-                        if item["thread_id"] == active_thread_id
-                    ),
-                    None,
-                )
-
-                if active_thread:
-                    current_id = clean_nowv_id(current_user["nowv_id"])
-                    read_field = (
-                        "user_a_last_read_at"
-                        if current_id == active_thread.get("user_a")
-                        else "user_b_last_read_at"
-                    )
-                    last_read = active_thread.get(read_field)
-                    last_sender = active_thread.get("last_message_sender_id")
-                    updated = active_thread.get("updated_at")
-
-                    if last_sender and last_sender != current_id and updated:
-                        try:
-                            message_time = datetime.fromisoformat(
-                                updated.replace("Z", "+00:00")
-                            )
-                            read_time = (
-                                datetime.fromisoformat(
-                                    last_read.replace("Z", "+00:00")
-                                )
-                                if last_read else None
-                            )
-                            if message_time.tzinfo is None:
-                                message_time = message_time.replace(
-                                    tzinfo=timezone.utc
-                                )
-                            if read_time and read_time.tzinfo is None:
-                                read_time = read_time.replace(
-                                    tzinfo=timezone.utc
-                                )
-
-                            if read_time is None or message_time > read_time:
-                                mark_dm_thread_read(
-                                    active_thread_id,
-                                    current_user["nowv_id"],
-                                )
-                        except (ValueError, TypeError, AttributeError) as exc:
-                            st.warning(f"Could not update read status: {exc}")
-
-                    other = active_thread["other_user"]
-                    st.divider()
-                    st.markdown(f"### Chat with {other['display_name']}")
-                    st.caption(
-                        f"{other['nowv_id']} · "
-                        f"Your language: {current_user['preferred_lang']} · "
-                        f"Their language: {other['preferred_lang']}"
+                if dm_threads:
+                    active_thread_id = st.session_state.get("nowv_active_dm")
+                    active_thread = next(
+                        (
+                            item for item in dm_threads
+                            if item["thread_id"] == active_thread_id
+                        ),
+                        None,
                     )
 
-                    st.text_input(
-                        "Search messages in this conversation",
-                        key=f"dm_search_{active_thread_id}",
-                        placeholder="Search message text...",
-                    )
+                    if active_thread:
+                        current_id = clean_nowv_id(current_user["nowv_id"])
+                        read_field = (
+                            "user_a_last_read_at"
+                            if current_id == active_thread.get("user_a")
+                            else "user_b_last_read_at"
+                        )
+                        last_read = active_thread.get(read_field)
+                        last_sender = active_thread.get("last_message_sender_id")
+                        updated = active_thread.get("updated_at")
 
-                    @st.fragment(run_every=2)
-                    def render_dm_messages(thread_id, user_id, other_name):
-                        try:
-                            messages = fetch_dm_messages(thread_id, user_id)
-                        except Exception as exc:
-                            st.error(f"Could not load messages: {exc}")
-                            return
-
-                        search_term = st.session_state.get(
-                            f"dm_search_{thread_id}", ""
-                        ).strip().casefold()
-
-                        messages_by_id = {
-                            str(message.get("id")): message for message in messages
-                        }
-
-                        visible_messages = []
-                        for message in messages:
-                            searchable = (
-                                str(message.get("original_text") or "")
-                                + " "
-                                + str(message.get("translated_text") or "")
-                            ).casefold()
-                            if not search_term or search_term in searchable:
-                                visible_messages.append(message)
-
-                        if not visible_messages:
-                            st.caption(
-                                "No messages match your search."
-                                if search_term else "No messages yet. Start the conversation."
-                            )
-
-                        try:
-                            reactions_by_message = fetch_message_reactions(
-                                "dm", thread_id
-                            )
-                        except Exception as reaction_exc:
-                            reactions_by_message = {}
-                            st.warning(
-                                f"Message reactions are temporarily unavailable: {reaction_exc}"
-                            )
-
-                        for dm_message in visible_messages:
-                            message_id = dm_message.get("id")
-                            is_mine = dm_message.get("sender_nowv_id") == user_id
-                            sender_label = "You" if is_mine else other_name
-                            deleted = bool(dm_message.get("deleted_at"))
-
-                            created = dm_message.get("created_at")
+                        if last_sender and last_sender != current_id and updated:
                             try:
-                                timestamp = datetime.fromisoformat(
-                                    str(created).replace("Z", "+00:00")
-                                ).astimezone().strftime("%b %d, %I:%M %p")
-                            except (ValueError, TypeError):
-                                timestamp = ""
+                                message_time = datetime.fromisoformat(
+                                    updated.replace("Z", "+00:00")
+                                )
+                                read_time = (
+                                    datetime.fromisoformat(
+                                        last_read.replace("Z", "+00:00")
+                                    )
+                                    if last_read else None
+                                )
+                                if message_time.tzinfo is None:
+                                    message_time = message_time.replace(
+                                        tzinfo=timezone.utc
+                                    )
+                                if read_time and read_time.tzinfo is None:
+                                    read_time = read_time.replace(
+                                        tzinfo=timezone.utc
+                                    )
 
-                            with st.chat_message("user" if is_mine else "assistant"):
+                                if read_time is None or message_time > read_time:
+                                    mark_dm_thread_read(
+                                        active_thread_id,
+                                        current_user["nowv_id"],
+                                    )
+                            except (ValueError, TypeError, AttributeError) as exc:
+                                st.warning(f"Could not update read status: {exc}")
+
+                        other = active_thread["other_user"]
+                        st.divider()
+                        st.markdown(f"### Chat with {other['display_name']}")
+                        st.caption(
+                            f"{other['nowv_id']} · "
+                            f"Your language: {current_user['preferred_lang']} · "
+                            f"Their language: {other['preferred_lang']}"
+                        )
+
+                        st.text_input(
+                            "Search messages in this conversation",
+                            key=f"dm_search_{active_thread_id}",
+                            placeholder="Search message text...",
+                        )
+
+                        @st.fragment(run_every=2)
+                        def render_dm_messages(thread_id, user_id, other_name):
+                            try:
+                                messages = fetch_dm_messages(thread_id, user_id)
+                            except Exception as exc:
+                                st.error(f"Could not load messages: {exc}")
+                                return
+
+                            search_term = st.session_state.get(
+                                f"dm_search_{thread_id}", ""
+                            ).strip().casefold()
+
+                            messages_by_id = {
+                                str(message.get("id")): message for message in messages
+                            }
+
+                            visible_messages = []
+                            for message in messages:
+                                searchable = (
+                                    str(message.get("original_text") or "")
+                                    + " "
+                                    + str(message.get("translated_text") or "")
+                                ).casefold()
+                                if not search_term or search_term in searchable:
+                                    visible_messages.append(message)
+
+                            if not visible_messages:
                                 st.caption(
-                                    f"{sender_label} · {timestamp}"
-                                    + (" · Edited" if dm_message.get("edited_at") else "")
+                                    "No messages match your search."
+                                    if search_term else "No messages yet. Start the conversation."
                                 )
 
-                                reply_id = dm_message.get("reply_to_message_id")
-                                if reply_id is not None:
-                                    replied = messages_by_id.get(str(reply_id))
-                                    if replied:
-                                        reply_preview = (
-                                            "Message deleted"
-                                            if replied.get("deleted_at")
-                                            else str(replied.get("original_text") or "")[:160]
-                                        )
-                                        st.caption(f"↪ Replying to: {reply_preview}")
+                            try:
+                                reactions_by_message = fetch_message_reactions(
+                                    "dm", thread_id
+                                )
+                            except Exception as reaction_exc:
+                                reactions_by_message = {}
+                                st.warning(
+                                    f"Message reactions are temporarily unavailable: {reaction_exc}"
+                                )
 
-                                if deleted:
-                                    st.caption("This message was deleted.")
-                                else:
-                                    message_kind = str(
-                                        dm_message.get("kind") or "Text"
-                                    ).lower()
-                                    original = dm_message.get("original_text") or ""
-                                    translated = dm_message.get("translated_text") or ""
+                            for dm_message in visible_messages:
+                                message_id = dm_message.get("id")
+                                is_mine = dm_message.get("sender_nowv_id") == user_id
+                                sender_label = "You" if is_mine else other_name
+                                deleted = bool(dm_message.get("deleted_at"))
 
-                                    is_voice_message = message_kind in ("voice", "voice note")
-                                    is_attachment = message_kind in ("photo", "video", "document")
-                                    if is_voice_message:
-                                        st.caption("🎙️ Voice message")
-                                        media_path = dm_message.get("media_path")
-                                        media_mime = (
-                                            dm_message.get("media_mime") or "audio/wav"
-                                        )
+                                created = dm_message.get("created_at")
+                                try:
+                                    timestamp = datetime.fromisoformat(
+                                        str(created).replace("Z", "+00:00")
+                                    ).astimezone().strftime("%b %d, %I:%M %p")
+                                except (ValueError, TypeError):
+                                    timestamp = ""
 
-                                        if media_path:
-                                            try:
-                                                voice_bytes = download_media(media_path)
-                                                if voice_bytes:
-                                                    st.audio(
-                                                        voice_bytes,
-                                                        format=media_mime,
-                                                    )
-                                            except Exception as audio_exc:
-                                                st.caption(
-                                                    f"Original audio unavailable: {audio_exc}"
-                                                )
+                                with st.chat_message("user" if is_mine else "assistant"):
+                                    st.caption(
+                                        f"{sender_label} · {timestamp}"
+                                        + (" · Edited" if dm_message.get("edited_at") else "")
+                                    )
 
-                                        if original:
-                                            st.caption(
-                                                f"Transcription ({dm_message.get('source_lang', 'original')}):"
+                                    reply_id = dm_message.get("reply_to_message_id")
+                                    if reply_id is not None:
+                                        replied = messages_by_id.get(str(reply_id))
+                                        if replied:
+                                            reply_preview = (
+                                                "Message deleted"
+                                                if replied.get("deleted_at")
+                                                else str(replied.get("original_text") or "")[:160]
                                             )
-                                            st.write(original)
+                                            st.caption(f"↪ Replying to: {reply_preview}")
 
-                                        if translated and translated != original:
-                                            st.caption(
-                                                f"Translation ({dm_message.get('target_lang', 'translated')}):"
-                                            )
-                                            st.write(translated)
-
-                                        speech_path = dm_message.get("speech_path")
-                                        if speech_path:
-                                            try:
-                                                speech_bytes = download_media(speech_path)
-                                                if speech_bytes:
-                                                    st.caption("🔊 Translated audio")
-                                                    st.audio(
-                                                        speech_bytes,
-                                                        format="audio/mpeg",
-                                                    )
-                                            except Exception:
-                                                st.caption(
-                                                    "Translated audio is temporarily unavailable."
-                                                )
-                                    elif is_attachment:
-                                        media_path = dm_message.get("media_path")
-                                        media_mime = dm_message.get("media_mime") or ""
-                                        filename = (
-                                            original.splitlines()[0].replace("📎 ", "", 1).strip()
-                                            if original else "NowV attachment"
-                                        )
-                                        caption_text = "\\n".join(original.splitlines()[1:]).strip()
-                                        if media_path:
-                                            try:
-                                                attachment_bytes = download_media(media_path)
-                                                if attachment_bytes:
-                                                    if media_mime.startswith("image/"):
-                                                        st.image(attachment_bytes, caption=filename, use_container_width=True)
-                                                    elif media_mime.startswith("video/"):
-                                                        st.video(attachment_bytes)
-                                                    else:
-                                                        st.download_button(
-                                                            f"📎 Download {filename}",
-                                                            data=attachment_bytes,
-                                                            file_name=filename,
-                                                            mime=media_mime or "application/octet-stream",
-                                                            key=f"dm_attachment_{thread_id}_{message_id}",
-                                                        )
-                                            except Exception as attachment_exc:
-                                                st.warning(f"Attachment unavailable: {attachment_exc}")
-                                        if caption_text:
-                                            st.write(caption_text)
-                                        if translated and translated != caption_text:
-                                            st.caption(
-                                                f"Translation ({dm_message.get('target_lang', 'translated')}):"
-                                            )
-                                            st.write(translated)
+                                    if deleted:
+                                        st.caption("This message was deleted.")
                                     else:
-                                        st.write(original)
-                                        if translated and translated != original:
-                                            st.caption(
-                                                f"Translation ({dm_message.get('target_lang', 'translated')}):"
+                                        message_kind = str(
+                                            dm_message.get("kind") or "Text"
+                                        ).lower()
+                                        original = dm_message.get("original_text") or ""
+                                        translated = dm_message.get("translated_text") or ""
+
+                                        is_voice_message = message_kind in ("voice", "voice note")
+                                        is_attachment = message_kind in ("photo", "video", "document")
+                                        if is_voice_message:
+                                            st.caption("🎙️ Voice message")
+                                            media_path = dm_message.get("media_path")
+                                            media_mime = (
+                                                dm_message.get("media_mime") or "audio/wav"
                                             )
-                                            st.write(translated)
-                                            if not is_mine:
-                                                t_col1, t_col2 = st.columns([1, 1.3])
-                                                with t_col1:
-                                                    if st.button(
-                                                        "🔊 Listen",
-                                                        key=f"dm_tts_{thread_id}_{message_id}",
-                                                    ):
-                                                        tts_bytes = generate_speech_bytes(
-                                                            translated,
-                                                            dm_message.get("target_lang", "English"),
+
+                                            if media_path:
+                                                try:
+                                                    voice_bytes = download_media(media_path)
+                                                    if voice_bytes:
+                                                        st.audio(
+                                                            voice_bytes,
+                                                            format=media_mime,
                                                         )
-                                                        if tts_bytes:
-                                                            st.audio(
-                                                                tts_bytes,
-                                                                format="audio/mpeg",
+                                                except Exception as audio_exc:
+                                                    st.caption(
+                                                        f"Original audio unavailable: {audio_exc}"
+                                                    )
+
+                                            if original:
+                                                st.caption(
+                                                    f"Transcription ({dm_message.get('source_lang', 'original')}):"
+                                                )
+                                                st.write(original)
+
+                                            if translated and translated != original:
+                                                st.caption(
+                                                    f"Translation ({dm_message.get('target_lang', 'translated')}):"
+                                                )
+                                                st.write(translated)
+
+                                            speech_path = dm_message.get("speech_path")
+                                            if speech_path:
+                                                try:
+                                                    speech_bytes = download_media(speech_path)
+                                                    if speech_bytes:
+                                                        st.caption("🔊 Translated audio")
+                                                        st.audio(
+                                                            speech_bytes,
+                                                            format="audio/mpeg",
+                                                        )
+                                                except Exception:
+                                                    st.caption(
+                                                        "Translated audio is temporarily unavailable."
+                                                    )
+                                        elif is_attachment:
+                                            media_path = dm_message.get("media_path")
+                                            media_mime = dm_message.get("media_mime") or ""
+                                            filename = (
+                                                original.splitlines()[0].replace("📎 ", "", 1).strip()
+                                                if original else "NowV attachment"
+                                            )
+                                            caption_text = "\\n".join(original.splitlines()[1:]).strip()
+                                            if media_path:
+                                                try:
+                                                    attachment_bytes = download_media(media_path)
+                                                    if attachment_bytes:
+                                                        if media_mime.startswith("image/"):
+                                                            st.image(attachment_bytes, caption=filename, use_container_width=True)
+                                                        elif media_mime.startswith("video/"):
+                                                            st.video(attachment_bytes)
+                                                        else:
+                                                            st.download_button(
+                                                                f"📎 Download {filename}",
+                                                                data=attachment_bytes,
+                                                                file_name=filename,
+                                                                mime=media_mime or "application/octet-stream",
+                                                                key=f"dm_attachment_{thread_id}_{message_id}",
                                                             )
-                                                with t_col2:
-                                                    if st.button(
-                                                        "🔍 Verify Meaning",
-                                                        key=f"dm_verify_{thread_id}_{message_id}",
-                                                    ):
-                                                        try:
-                                                            verified = translate_chat_text(
+                                                except Exception as attachment_exc:
+                                                    st.warning(f"Attachment unavailable: {attachment_exc}")
+                                            if caption_text:
+                                                st.write(caption_text)
+                                            if translated and translated != caption_text:
+                                                st.caption(
+                                                    f"Translation ({dm_message.get('target_lang', 'translated')}):"
+                                                )
+                                                st.write(translated)
+                                        else:
+                                            st.write(original)
+                                            if translated and translated != original:
+                                                st.caption(
+                                                    f"Translation ({dm_message.get('target_lang', 'translated')}):"
+                                                )
+                                                st.write(translated)
+                                                if not is_mine:
+                                                    t_col1, t_col2 = st.columns([1, 1.3])
+                                                    with t_col1:
+                                                        if st.button(
+                                                            "🔊 Listen",
+                                                            key=f"dm_tts_{thread_id}_{message_id}",
+                                                        ):
+                                                            tts_bytes = generate_speech_bytes(
                                                                 translated,
                                                                 dm_message.get("target_lang", "English"),
-                                                                dm_message.get("source_lang", "English"),
                                                             )
-                                                            st.caption(
-                                                                f"Back-translation: {verified}"
-                                                            )
-                                                        except Exception as verify_exc:
-                                                            st.caption(
-                                                                f"Verification unavailable: {verify_exc}"
-                                                            )
-
-                                if is_mine:
-                                    st.caption(
-                                        "✓✓ Read" if dm_message.get("read_at") else "✓ Sent"
-                                    )
-
-                                if not deleted:
-                                    render_reaction_controls(
-                                        "dm",
-                                        thread_id,
-                                        message_id,
-                                        reactions_by_message,
-                                        user_id,
-                                    )
-                                    if st.button(
-                                        "Reply",
-                                        key=f"dm_reply_{thread_id}_{message_id}",
-                                    ):
-                                        st.session_state["nowv_dm_reply"] = {
-                                            "thread_id": thread_id,
-                                            "message_id": message_id,
-                                            "preview": str(
-                                                dm_message.get("original_text") or ""
-                                            )[:100],
-                                        }
-                                        st.rerun()
+                                                            if tts_bytes:
+                                                                st.audio(
+                                                                    tts_bytes,
+                                                                    format="audio/mpeg",
+                                                                )
+                                                    with t_col2:
+                                                        if st.button(
+                                                            "🔍 Verify Meaning",
+                                                            key=f"dm_verify_{thread_id}_{message_id}",
+                                                        ):
+                                                            try:
+                                                                verified = translate_chat_text(
+                                                                    translated,
+                                                                    dm_message.get("target_lang", "English"),
+                                                                    dm_message.get("source_lang", "English"),
+                                                                )
+                                                                st.caption(
+                                                                    f"Back-translation: {verified}"
+                                                                )
+                                                            except Exception as verify_exc:
+                                                                st.caption(
+                                                                    f"Verification unavailable: {verify_exc}"
+                                                                )
 
                                     if is_mine:
-                                        with st.expander("Edit message"):
-                                            with st.form(
-                                                f"dm_edit_form_{thread_id}_{message_id}"
-                                            ):
-                                                edited_text = st.text_area(
-                                                    "Updated message",
-                                                    value=dm_message.get("original_text", ""),
-                                                    max_chars=10000,
-                                                    key=f"dm_edit_text_{thread_id}_{message_id}",
-                                                )
-                                                edit_submit = st.form_submit_button("Save edit")
+                                        st.caption(
+                                            "✓✓ Read" if dm_message.get("read_at") else "✓ Sent"
+                                        )
 
-                                            if edit_submit:
-                                                try:
-                                                    edit_dm_message(
-                                                        thread_id,
-                                                        user_id,
-                                                        message_id,
-                                                        edited_text,
+                                    if not deleted:
+                                        render_reaction_controls(
+                                            "dm",
+                                            thread_id,
+                                            message_id,
+                                            reactions_by_message,
+                                            user_id,
+                                        )
+                                        if st.button(
+                                            "Reply",
+                                            key=f"dm_reply_{thread_id}_{message_id}",
+                                        ):
+                                            st.session_state["nowv_dm_reply"] = {
+                                                "thread_id": thread_id,
+                                                "message_id": message_id,
+                                                "preview": str(
+                                                    dm_message.get("original_text") or ""
+                                                )[:100],
+                                            }
+                                            st.rerun()
+
+                                        if is_mine:
+                                            with st.expander("Edit message"):
+                                                with st.form(
+                                                    f"dm_edit_form_{thread_id}_{message_id}"
+                                                ):
+                                                    edited_text = st.text_area(
+                                                        "Updated message",
+                                                        value=dm_message.get("original_text", ""),
+                                                        max_chars=10000,
+                                                        key=f"dm_edit_text_{thread_id}_{message_id}",
                                                     )
-                                                    st.success("Message updated.")
+                                                    edit_submit = st.form_submit_button("Save edit")
+
+                                                if edit_submit:
+                                                    try:
+                                                        edit_dm_message(
+                                                            thread_id,
+                                                            user_id,
+                                                            message_id,
+                                                            edited_text,
+                                                        )
+                                                        st.success("Message updated.")
+                                                        st.rerun()
+                                                    except Exception as exc:
+                                                        st.error(f"Could not edit message: {exc}")
+
+                                            if st.button(
+                                                "Delete message",
+                                                key=f"dm_delete_{thread_id}_{message_id}",
+                                            ):
+                                                try:
+                                                    delete_dm_message(
+                                                        thread_id, user_id, message_id
+                                                    )
+                                                    st.success("Message deleted.")
                                                     st.rerun()
                                                 except Exception as exc:
-                                                    st.error(f"Could not edit message: {exc}")
-
-                                        if st.button(
-                                            "Delete message",
-                                            key=f"dm_delete_{thread_id}_{message_id}",
-                                        ):
-                                            try:
-                                                delete_dm_message(
-                                                    thread_id, user_id, message_id
-                                                )
-                                                st.success("Message deleted.")
-                                                st.rerun()
-                                            except Exception as exc:
-                                                st.error(f"Could not delete message: {exc}")
+                                                    st.error(f"Could not delete message: {exc}")
 
 
-                    render_dm_messages(
-                        active_thread_id,
-                        current_user["nowv_id"],
-                        other["display_name"],
-                    )
-
-                    reply_state = st.session_state.get("nowv_dm_reply")
-                    if reply_state and reply_state.get("thread_id") == active_thread_id:
-                        st.info(f"Replying to: {reply_state.get('preview', '')}")
-                        if st.button("Cancel reply", key=f"dm_cancel_reply_{active_thread_id}"):
-                            st.session_state.pop("nowv_dm_reply", None)
-                            st.rerun()
-                    else:
-                        reply_state = None
-
-                    with st.form(
-                        f"dm_message_form_{active_thread_id}",
-                        clear_on_submit=True,
-                    ):
-                        message_text = st.text_area(
-                            "Message",
-                            placeholder="Type your message...",
-                            max_chars=10000,
-                        )
-                        source_lang = st.selectbox(
-                            "Your message language",
-                            list(LANGUAGES.keys()),
-                            index=(
-                                list(LANGUAGES.keys()).index(current_user["preferred_lang"])
-                                if current_user["preferred_lang"] in LANGUAGES else 0
-                            ),
-                            key=f"dm_language_{active_thread_id}",
-                        )
-                        send_submit = st.form_submit_button(
-                            "Send Message",
-                            type="primary",
-                            use_container_width=True,
+                        render_dm_messages(
+                            active_thread_id,
+                            current_user["nowv_id"],
+                            other["display_name"],
                         )
 
-                    if send_submit:
-                        try:
-                            send_dm_message(
-                                active_thread_id,
-                                current_user,
-                                message_text,
-                                source_lang,
-                                reply_state.get("message_id") if reply_state else None,
+                        reply_state = st.session_state.get("nowv_dm_reply")
+                        if reply_state and reply_state.get("thread_id") == active_thread_id:
+                            st.info(f"Replying to: {reply_state.get('preview', '')}")
+                            if st.button("Cancel reply", key=f"dm_cancel_reply_{active_thread_id}"):
+                                st.session_state.pop("nowv_dm_reply", None)
+                                st.rerun()
+                        else:
+                            reply_state = None
+
+                        with st.form(
+                            f"dm_message_form_{active_thread_id}",
+                            clear_on_submit=True,
+                        ):
+                            message_text = st.text_area(
+                                "Message",
+                                placeholder="Type your message...",
+                                max_chars=10000,
                             )
-                            st.session_state.pop("nowv_dm_reply", None)
-                            st.rerun()
-                        except Exception as exc:
-                            st.error(f"Message could not be sent: {exc}")
-                    with st.expander("🎙️ Record a voice note"):
-                        st.caption(
-                            "Record in your selected language. NowV will transcribe "
-                            "and translate it for the recipient."
-                        )
-                        voice_input_version_key = (
-                            f"dm_voice_input_version_{active_thread_id}"
-                        )
-                        if voice_input_version_key not in st.session_state:
-                            st.session_state[voice_input_version_key] = 0
+                            source_lang = st.selectbox(
+                                "Your message language",
+                                list(LANGUAGES.keys()),
+                                index=(
+                                    list(LANGUAGES.keys()).index(current_user["preferred_lang"])
+                                    if current_user["preferred_lang"] in LANGUAGES else 0
+                                ),
+                                key=f"dm_language_{active_thread_id}",
+                            )
+                            send_submit = st.form_submit_button(
+                                "Send Message",
+                                type="primary",
+                                use_container_width=True,
+                            )
 
-                        audio_file = st.audio_input(
-                            "Record a voice note",
-                            key=(
-                                f"dm_voice_input_{active_thread_id}_"
-                                f"{st.session_state[voice_input_version_key]}"
-                            ),
-                        )
+                        if send_submit:
+                            try:
+                                send_dm_message(
+                                    active_thread_id,
+                                    current_user,
+                                    message_text,
+                                    source_lang,
+                                    reply_state.get("message_id") if reply_state else None,
+                                )
+                                st.session_state.pop("nowv_dm_reply", None)
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"Message could not be sent: {exc}")
+                        with st.expander("🎙️ Record a voice note"):
+                            st.caption(
+                                "Record in your selected language. NowV will transcribe "
+                                "and translate it for the recipient."
+                            )
+                            voice_input_version_key = (
+                                f"dm_voice_input_version_{active_thread_id}"
+                            )
+                            if voice_input_version_key not in st.session_state:
+                                st.session_state[voice_input_version_key] = 0
 
-                        if audio_file is not None:
-                            audio_data = audio_file.getvalue()
-                            audio_mime = audio_file.type or "audio/wav"
-                            audio_hash = hashlib.sha256(audio_data).hexdigest()
-                            sent_hash_key = f"dm_voice_sent_{active_thread_id}"
+                            audio_file = st.audio_input(
+                                "Record a voice note",
+                                key=(
+                                    f"dm_voice_input_{active_thread_id}_"
+                                    f"{st.session_state[voice_input_version_key]}"
+                                ),
+                            )
 
-                            if audio_data:
-                                st.audio(audio_data, format=audio_mime)
+                            if audio_file is not None:
+                                audio_data = audio_file.getvalue()
+                                audio_mime = audio_file.type or "audio/wav"
+                                audio_hash = hashlib.sha256(audio_data).hexdigest()
+                                sent_hash_key = f"dm_voice_sent_{active_thread_id}"
 
+                                if audio_data:
+                                    st.audio(audio_data, format=audio_mime)
+
+                                    if st.button(
+                                        "Send voice note",
+                                        key=f"dm_voice_send_{active_thread_id}",
+                                        type="primary",
+                                    ):
+                                        if st.session_state.get(sent_hash_key) == audio_hash:
+                                            st.info("This recording has already been sent.")
+                                        else:
+                                            try:
+                                                voice_source_lang = st.session_state.get(
+                                                    f"dm_language_{active_thread_id}",
+                                                    current_user.get("preferred_lang", "English"),
+                                                )
+                                                send_dm_voice_message(
+                                                    active_thread_id,
+                                                    current_user,
+                                                    audio_data,
+                                                    audio_mime,
+                                                    voice_source_lang,
+                                                    reply_state.get("message_id")
+                                                    if reply_state else None,
+                                                )
+                                                st.session_state[sent_hash_key] = audio_hash
+                                                st.session_state[voice_input_version_key] += 1
+                                                st.session_state.pop("nowv_dm_reply", None)
+                                                st.success("Voice note sent.")
+                                                st.rerun()
+                                            except Exception as voice_exc:
+                                                st.error(
+                                                    f"Voice note could not be sent: {voice_exc}"
+                                                )
+
+                        with st.expander("📎 Send a photo, video or document"):
+                            st.caption("Attach a file up to 50 MB. Videos are transcribed and translated; captions are translated for photos and documents.")
+                            dm_attachment = st.file_uploader(
+                                "Choose a photo, video or document",
+                                type=[
+                                    "jpg", "jpeg", "png", "webp", "gif",
+                                    "mp4", "mov", "webm",
+                                    "pdf", "doc", "docx", "xls", "xlsx",
+                                    "ppt", "pptx", "txt", "csv",
+                                ],
+                                key=f"dm_attachment_upload_{active_thread_id}",
+                            )
+                            dm_attachment_caption = st.text_area(
+                                "Caption (optional)",
+                                max_chars=2000,
+                                key=f"dm_attachment_caption_{active_thread_id}",
+                            )
+                            if dm_attachment is not None:
+                                dm_attachment_bytes = dm_attachment.getvalue()
+                                st.caption(f"Selected: {dm_attachment.name} · {len(dm_attachment_bytes) / (1024 * 1024):.1f} MB")
                                 if st.button(
-                                    "Send voice note",
-                                    key=f"dm_voice_send_{active_thread_id}",
+                                    "Send attachment",
+                                    key=f"dm_attachment_send_{active_thread_id}",
                                     type="primary",
                                 ):
-                                    if st.session_state.get(sent_hash_key) == audio_hash:
-                                        st.info("This recording has already been sent.")
+                                    dm_attachment_hash = hashlib.sha256(dm_attachment_bytes).hexdigest()
+                                    dm_sent_key = f"dm_attachment_sent_{active_thread_id}"
+                                    if st.session_state.get(dm_sent_key) == dm_attachment_hash:
+                                        st.info("This file has already been sent.")
                                     else:
                                         try:
-                                            voice_source_lang = st.session_state.get(
-                                                f"dm_language_{active_thread_id}",
-                                                current_user.get("preferred_lang", "English"),
-                                            )
-                                            send_dm_voice_message(
-                                                active_thread_id,
-                                                current_user,
-                                                audio_data,
-                                                audio_mime,
-                                                voice_source_lang,
-                                                reply_state.get("message_id")
-                                                if reply_state else None,
-                                            )
-                                            st.session_state[sent_hash_key] = audio_hash
-                                            st.session_state[voice_input_version_key] += 1
+                                            with st.spinner("Uploading and preparing your attachment..."):
+                                                attachment_source_lang = st.session_state.get(
+                                                    f"dm_language_{active_thread_id}",
+                                                    current_user.get("preferred_lang", "English"),
+                                                )
+                                                send_dm_attachment_message(
+                                                    active_thread_id,
+                                                    current_user,
+                                                    dm_attachment.name,
+                                                    dm_attachment_bytes,
+                                                    attachment_source_lang,
+                                                    dm_attachment_caption,
+                                                    reply_state.get("message_id") if reply_state else None,
+                                                )
+                                            st.session_state[dm_sent_key] = dm_attachment_hash
                                             st.session_state.pop("nowv_dm_reply", None)
-                                            st.success("Voice note sent.")
+                                            st.success("Attachment sent.")
                                             st.rerun()
-                                        except Exception as voice_exc:
-                                            st.error(
-                                                f"Voice note could not be sent: {voice_exc}"
-                                            )
-
-                    with st.expander("📎 Send a photo, video or document"):
-                        st.caption("Attach a file up to 50 MB. Videos are transcribed and translated; captions are translated for photos and documents.")
-                        dm_attachment = st.file_uploader(
-                            "Choose a photo, video or document",
-                            type=[
-                                "jpg", "jpeg", "png", "webp", "gif",
-                                "mp4", "mov", "webm",
-                                "pdf", "doc", "docx", "xls", "xlsx",
-                                "ppt", "pptx", "txt", "csv",
-                            ],
-                            key=f"dm_attachment_upload_{active_thread_id}",
-                        )
-                        dm_attachment_caption = st.text_area(
-                            "Caption (optional)",
-                            max_chars=2000,
-                            key=f"dm_attachment_caption_{active_thread_id}",
-                        )
-                        if dm_attachment is not None:
-                            dm_attachment_bytes = dm_attachment.getvalue()
-                            st.caption(f"Selected: {dm_attachment.name} · {len(dm_attachment_bytes) / (1024 * 1024):.1f} MB")
-                            if st.button(
-                                "Send attachment",
-                                key=f"dm_attachment_send_{active_thread_id}",
-                                type="primary",
-                            ):
-                                dm_attachment_hash = hashlib.sha256(dm_attachment_bytes).hexdigest()
-                                dm_sent_key = f"dm_attachment_sent_{active_thread_id}"
-                                if st.session_state.get(dm_sent_key) == dm_attachment_hash:
-                                    st.info("This file has already been sent.")
-                                else:
-                                    try:
-                                        with st.spinner("Uploading and preparing your attachment..."):
-                                            attachment_source_lang = st.session_state.get(
-                                                f"dm_language_{active_thread_id}",
-                                                current_user.get("preferred_lang", "English"),
-                                            )
-                                            send_dm_attachment_message(
-                                                active_thread_id,
-                                                current_user,
-                                                dm_attachment.name,
-                                                dm_attachment_bytes,
-                                                attachment_source_lang,
-                                                dm_attachment_caption,
-                                                reply_state.get("message_id") if reply_state else None,
-                                            )
-                                        st.session_state[dm_sent_key] = dm_attachment_hash
-                                        st.session_state.pop("nowv_dm_reply", None)
-                                        st.success("Attachment sent.")
-                                        st.rerun()
-                                    except Exception as attachment_exc:
-                                        st.error(f"Attachment could not be sent: {attachment_exc}")
+                                        except Exception as attachment_exc:
+                                            st.error(f"Attachment could not be sent: {attachment_exc}")
 
 
-            else:
-                st.info(
-                    "No private conversations yet. Find someone by their "
-                    "NowV ID to start a conversation."
-                )
+                else:
+                    st.info(
+                        "No private conversations yet. Find someone by their "
+                        "NowV ID to start a conversation."
+                    )
 
         else:
             login_tab, register_tab = st.tabs(
