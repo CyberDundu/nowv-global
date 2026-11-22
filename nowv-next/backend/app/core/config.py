@@ -93,6 +93,14 @@ class Settings(BaseSettings):
             ):
                 raise ValueError("Trusted origins must be exact HTTP(S) origins.")
 
+            if (
+                self.environment == "production"
+                and parsed_origin.scheme != "https"
+            ):
+                raise ValueError(
+                    "Production trusted origins must use HTTPS."
+                )
+
         if bool(self.supabase_url) != bool(self.supabase_service_key):
             raise ValueError(
                 "Supabase URL and service key must be configured together."
@@ -108,6 +116,11 @@ class Settings(BaseSettings):
                 or parsed.password is not None
             ):
                 raise ValueError("Supabase URL must be a valid HTTP(S) URL.")
+
+            if self.environment == "production" and parsed.scheme != "https":
+                raise ValueError(
+                    "Production Supabase URL must use HTTPS."
+                )
 
         return self
 

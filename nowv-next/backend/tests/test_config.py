@@ -23,12 +23,47 @@ def test_production_rejects_insecure_cookie():
 
 def test_production_accepts_secure_cookie():
     config = Settings(
+        _env_file=None,
         environment="production",
         session_cookie_secure=True,
         rate_limit_hmac_secret="test-rate-limit-secret-32-bytes-minimum",
+        trusted_origins=["https://app.example.com"],
+        supabase_url="https://example.supabase.co",
+        supabase_service_key="test-service-key",
     )
     assert config.session_cookie_secure is True
     assert config.rate_limit_hmac_secret is not None
+    assert config.supabase_configured is True
+
+
+def test_production_rejects_http_trusted_origins():
+    with pytest.raises(
+        ValidationError,
+        match="Production trusted origins must use HTTPS",
+    ):
+        Settings(
+            _env_file=None,
+            environment="production",
+            session_cookie_secure=True,
+            rate_limit_hmac_secret="test-rate-limit-secret-32-bytes-minimum",
+            trusted_origins=["http://app.example.com"],
+        )
+
+
+def test_production_rejects_http_supabase_url():
+    with pytest.raises(
+        ValidationError,
+        match="Production Supabase URL must use HTTPS",
+    ):
+        Settings(
+            _env_file=None,
+            environment="production",
+            session_cookie_secure=True,
+            rate_limit_hmac_secret="test-rate-limit-secret-32-bytes-minimum",
+            trusted_origins=["https://app.example.com"],
+            supabase_url="http://example.supabase.co",
+            supabase_service_key="test-service-key",
+        )
 
 
 def test_production_requires_rate_limit_hmac_secret():
