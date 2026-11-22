@@ -861,3 +861,69 @@ def test_sessions_are_isolated_between_accounts():
         )
         if cleanup.returncode != 0:
             pytest.fail("Account isolation cleanup failed: " + cleanup.stderr)
+
+
+def test_login_rejects_attacker_chosen_session_token():
+    from http.cookies import SimpleCookie
+
+    origin = _trusted_origin()
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    username = "fx_" + secrets.token_hex(9)
+    password = "NowV-Local-Integration-2026!"
+    cookie_name = settings.session_cookie_name
+    attacker_token = "attacker-controlled-session-token"
+
+    try:
+        with TestClient(app) as victim:
+            registered = victim.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Fixation Tester",
+                    "preferred_lang": "English",
+                    "password": password,
+                },
+                headers={"Origin": origin},
+            )
+            assert registered.status_code == 201, registered.text
+
+            victim.cookies.set(cookie_name, attacker_token)
+
+            login = victim.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
+                headers={"Origin": origin},
+            )
+            assert login.status_code == 200, login.text
+
+            response_cookie = SimpleCookie()
+            response_cookie.load(login.headers.get("set-cookie", ""))
+            assert cookie_name in response_cookie
+            issued_token = response_cookie[cookie_name].value
+            assert issued_token
+            assert issued_token != attacker_token
+
+            assert victim.get("/api/v1/auth/me").status_code == 200
+
+        with TestClient(app) as attacker:
+            attacker.cookies.set(cookie_name, attacker_token)
+            rejected = attacker.get("/api/v1/auth/me")
+            assert rejected.status_code == 401, rejected.text
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}'); "
+            f"DELETE FROM public.nowv_users WHERE username = '{username}';"
+        )
+        cleanup = subprocess.run(
+            [psql, "-d", db_url, "-X", "-v", "ON_ERROR_STOP=1",
+             "-c", cleanup_sql],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail("Session fixation cleanup failed: " + cleanup.stderr)
