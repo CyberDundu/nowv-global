@@ -1,3 +1,4 @@
+from datetime import timedelta
 import os
 import hashlib
 import secrets
@@ -927,3 +928,142 @@ def test_login_rejects_attacker_chosen_session_token():
         )
         if cleanup.returncode != 0:
             pytest.fail("Session fixation cleanup failed: " + cleanup.stderr)
+
+
+@pytest.mark.parametrize(
+    ("expires_delta", "absolute_delta"),
+    [
+        (timedelta(minutes=-5), timedelta(hours=1)),
+        (timedelta(minutes=-10), timedelta(minutes=-5)),
+    ],
+    ids=["inactivity-expired", "absolute-expired"],
+)
+def test_expired_sessions_are_rejected(expires_delta, absolute_delta):
+    from datetime import datetime, timedelta, timezone
+
+    origin = _trusted_origin()
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db = create_supabase_client(settings)
+    username = "exp_" + secrets.token_hex(9)
+    cookie_name = settings.session_cookie_name
+
+    try:
+        with TestClient(app) as client:
+            registered = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Expiry Tester",
+                    "preferred_lang": "English",
+                    "password": "NowV-Local-Integration-2026!",
+                },
+                headers={"Origin": origin},
+            )
+            assert registered.status_code == 201, registered.text
+
+            token = client.cookies.get(cookie_name)
+            assert token
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            now = datetime.now(timezone.utc)
+
+            db.table("nowv_user_sessions").update({
+                "created_at": (now - timedelta(hours=2)).isoformat(),
+                "last_seen_at": (now - timedelta(minutes=30)).isoformat(),
+                "expires_at": (now + expires_delta).isoformat(),
+                "absolute_expires_at": (now + absolute_delta).isoformat(),
+            }).eq("token_hash", token_hash).execute()
+
+            rejected = client.get("/api/v1/auth/me")
+            assert rejected.status_code == 401, rejected.text
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}'); "
+            f"DELETE FROM public.nowv_users WHERE username = '{username}';"
+        )
+        cleanup = subprocess.run(
+            [psql, "-d", db_url, "-X", "-v", "ON_ERROR_STOP=1",
+             "-c", cleanup_sql],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail("Expiry test cleanup failed: " + cleanup.stderr)
+
+
+def test_session_renewal_never_exceeds_absolute_expiry():
+    from datetime import datetime, timedelta, timezone
+
+    origin = _trusted_origin()
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db = create_supabase_client(settings)
+    username = "cap_" + secrets.token_hex(9)
+    cookie_name = settings.session_cookie_name
+
+    try:
+        with TestClient(app) as client:
+            registered = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Expiry Cap Tester",
+                    "preferred_lang": "English",
+                    "password": "NowV-Local-Integration-2026!",
+                },
+                headers={"Origin": origin},
+            )
+            assert registered.status_code == 201, registered.text
+
+            token = client.cookies.get(cookie_name)
+            assert token
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+            now = datetime.now(timezone.utc)
+            initial_expiry = now + timedelta(minutes=1)
+            absolute_expiry = now + timedelta(minutes=5)
+
+            db.table("nowv_user_sessions").update({
+                "expires_at": initial_expiry.isoformat(),
+                "absolute_expires_at": absolute_expiry.isoformat(),
+            }).eq("token_hash", token_hash).execute()
+
+            renewed = client.get("/api/v1/auth/me")
+            assert renewed.status_code == 200, renewed.text
+
+            session = (
+                db.table("nowv_user_sessions")
+                .select("expires_at", "absolute_expires_at")
+                .eq("token_hash", token_hash)
+                .execute()
+                .data[0]
+            )
+
+            actual_expiry = datetime.fromisoformat(session["expires_at"])
+            actual_absolute = datetime.fromisoformat(
+                session["absolute_expires_at"]
+            )
+
+            assert actual_expiry > initial_expiry
+            assert actual_expiry == actual_absolute
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}'); "
+            f"DELETE FROM public.nowv_users WHERE username = '{username}';"
+        )
+        cleanup = subprocess.run(
+            [psql, "-d", db_url, "-X", "-v", "ON_ERROR_STOP=1",
+             "-c", cleanup_sql],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail("Expiry cap test cleanup failed: " + cleanup.stderr)
