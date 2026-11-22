@@ -1,5 +1,12 @@
 BEGIN;
 
+CREATE TABLE IF NOT EXISTS public.nowv_login_attempts (
+    attempt_key TEXT PRIMARY KEY,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE OR REPLACE FUNCTION public.nowv_check_login_lockout(
     p_attempt_key TEXT
 )
