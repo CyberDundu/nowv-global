@@ -19,6 +19,7 @@ def test_accepts_exact_trusted_origin(origin):
         {},
         {"origin": "".join(("https", "://", "evil.example"))},
         {"origin": settings.trusted_origins[0] + "/unexpected"},
+        {"origin": settings.trusted_origins[0] + ", https://evil.example"},
     ],
 )
 def test_rejects_missing_or_untrusted_origin(headers):
