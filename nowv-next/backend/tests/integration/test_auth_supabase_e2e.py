@@ -1074,3 +1074,29 @@ def test_me_rejects_missing_session():
         response = client.get("/api/v1/auth/me")
 
     assert response.status_code == 401, response.text
+
+
+def test_protected_auth_routes_reject_missing_session():
+    origin = _trusted_origin()
+
+    with TestClient(app) as client:
+        headers = {"Origin": origin}
+
+        claim = client.post(
+            "/api/v1/auth/claim-username",
+            json={"username": "unauthenticated_test"},
+            headers=headers,
+        )
+        assert claim.status_code == 401, claim.text
+
+        logout_all = client.post(
+            "/api/v1/auth/logout-all",
+            headers=headers,
+        )
+        assert logout_all.status_code == 401, logout_all.text
+
+        logout = client.post(
+            "/api/v1/auth/logout",
+            headers=headers,
+        )
+        assert logout.status_code == 200, logout.text
