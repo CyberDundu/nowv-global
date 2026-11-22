@@ -298,3 +298,367 @@ def test_auth_failure_paths_and_login_lockout():
                 "Could not clean up temporary failure-test account: "
                 + cleanup.stderr
             )
+
+
+
+def test_concurrent_registration_same_username():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    assert settings.environment == "test"
+
+    api_host = urlsplit(settings.supabase_url).hostname
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db_host = urlsplit(db_url).hostname
+
+    assert api_host in {"127.0.0.1", "localhost"}
+    assert db_host in {"127.0.0.1", "localhost"}
+
+    origin = _trusted_origin()
+    assert origin in settings.trusted_origins
+
+    worker_count = 5
+    barrier = Barrier(worker_count)
+    username = "race_" + secrets.token_hex(7)
+    password = "NowV-Local-Race-Test-2026!"
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db = create_supabase_client(settings)
+
+    def register_at_same_time():
+        with TestClient(app) as client:
+            barrier.wait(timeout=20)
+            return client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Concurrent Tester",
+                    "preferred_lang": "English",
+                    "password": password,
+                },
+                headers={"Origin": origin},
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(register_at_same_time)
+                for _ in range(worker_count)
+            ]
+            responses = [future.result(timeout=60) for future in futures]
+
+        statuses = [response.status_code for response in responses]
+
+        assert statuses.count(201) == 1, (
+            f"Expected exactly one successful registration; got {statuses}. "
+            f"Responses: {[r.text for r in responses]}"
+        )
+        assert statuses.count(409) == worker_count - 1, (
+            f"Expected four username conflicts; got {statuses}. "
+            f"Responses: {[r.text for r in responses]}"
+        )
+
+        users = (
+            db.table("nowv_users")
+            .select("nowv_id,username")
+            .eq("username", username)
+            .execute()
+            .data
+        )
+        assert len(users) == 1
+        user_id = users[0]["nowv_id"]
+
+        sessions = (
+            db.table("nowv_user_sessions")
+            .select("id,user_id")
+            .eq("user_id", user_id)
+            .execute()
+            .data
+        )
+        assert len(sessions) == 1
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}');"
+            "\nDELETE FROM public.nowv_users "
+            f"WHERE username = '{username}';"
+        )
+
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Concurrent-registration cleanup failed: "
+                + cleanup.stderr
+            )
+
+
+
+def test_concurrent_logins_create_independent_sessions():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    assert settings.environment == "test"
+
+    api_host = urlsplit(settings.supabase_url).hostname
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+
+    assert api_host in {"127.0.0.1", "localhost"}
+    assert urlsplit(db_url).hostname in {"127.0.0.1", "localhost"}
+
+    origin = _trusted_origin()
+    assert origin in settings.trusted_origins
+
+    worker_count = 5
+    barrier = Barrier(worker_count)
+    username = "login_" + secrets.token_hex(7)
+    password = "NowV-Local-Concurrency-2026!"
+    cookie_name = settings.session_cookie_name
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db = create_supabase_client(settings)
+
+    try:
+        # Create the account before starting concurrent login requests.
+        with TestClient(app) as seed_client:
+            registered = seed_client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Login Concurrency Tester",
+                    "preferred_lang": "English",
+                    "password": password,
+                },
+                headers={"Origin": origin},
+            )
+            assert registered.status_code == 201, registered.text
+
+        users = (
+            db.table("nowv_users")
+            .select("nowv_id")
+            .eq("username", username)
+            .execute()
+            .data
+        )
+        assert len(users) == 1
+        user_id = users[0]["nowv_id"]
+
+        def login_at_same_time():
+            with TestClient(app) as client:
+                barrier.wait(timeout=20)
+
+                response = client.post(
+                    "/api/v1/auth/login",
+                    json={
+                        "identifier": username,
+                        "password": password,
+                    },
+                    headers={"Origin": origin},
+                )
+
+                token = client.cookies.get(cookie_name)
+                me_status = None
+
+                if response.status_code == 200 and token:
+                    me_status = client.get(
+                        "/api/v1/auth/me"
+                    ).status_code
+
+                return response.status_code, token, me_status, response.text
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(login_at_same_time)
+                for _ in range(worker_count)
+            ]
+            results = [future.result(timeout=90) for future in futures]
+
+        statuses = [item[0] for item in results]
+        tokens = [item[1] for item in results]
+        me_statuses = [item[2] for item in results]
+
+        assert statuses == [200] * worker_count, (
+            f"Concurrent login failures: {statuses}. "
+            f"Responses: {[item[3] for item in results]}"
+        )
+
+        assert all(tokens), "A successful login did not issue a session cookie."
+        assert len(set(tokens)) == worker_count, (
+            "Concurrent logins received duplicate session tokens."
+        )
+        assert me_statuses == [200] * worker_count, (
+            f"Authenticated profile checks failed: {me_statuses}"
+        )
+
+        sessions = (
+            db.table("nowv_user_sessions")
+            .select("id,token_hash,revoked_at")
+            .eq("user_id", user_id)
+            .execute()
+            .data
+        )
+
+        # One registration session plus five independent login sessions.
+        assert len(sessions) == worker_count + 1
+        assert len({row["token_hash"] for row in sessions}) == worker_count + 1
+        assert all(row["revoked_at"] is None for row in sessions)
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}');"
+            "\nDELETE FROM public.nowv_users "
+            f"WHERE username = '{username}';"
+        )
+
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Concurrent-login cleanup failed: " + cleanup.stderr
+            )
+
+
+
+def test_concurrent_failed_logins_enforce_atomic_lockout():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    worker_count = 10
+    origin = _trusted_origin()
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    cookie_name = settings.session_cookie_name
+    username = "it_" + secrets.token_hex(9)
+    password = "NowV-Local-Integration-2026!"
+    wrong_password = "Definitely-Wrong-Password-2026!"
+    db = create_supabase_client(settings)
+
+    with TestClient(app) as client:
+        registered = client.post(
+            "/api/v1/auth/register",
+            json={
+                "username": username,
+                "display_name": "Lockout Test",
+                "preferred_lang": "en",
+                "password": password,
+            },
+            headers={"Origin": origin},
+        )
+    assert registered.status_code == 201, registered.text
+
+    users = (
+        db.table("nowv_users")
+        .select("nowv_id")
+        .eq("username", username)
+        .execute()
+        .data
+    )
+    assert len(users) == 1
+    user_id = users[0]["nowv_id"]
+    identifier_hash = hashlib.sha256(
+        user_id.upper().encode("utf-8")
+    ).hexdigest()
+
+    barrier = Barrier(worker_count)
+
+    def submit_wrong_password():
+        with TestClient(app) as client:
+            barrier.wait(timeout=20)
+            response = client.post(
+                "/api/v1/auth/login",
+                json={
+                    "identifier": username,
+                    "password": wrong_password,
+                },
+                headers={"Origin": origin},
+            )
+            return response.status_code, response.text
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(submit_wrong_password)
+                for _ in range(worker_count)
+            ]
+            results = [future.result(timeout=90) for future in futures]
+
+        statuses = [status for status, _ in results]
+        assert all(status in {401, 429} for status in statuses), (
+            f"Unexpected concurrent login responses: {results}"
+        )
+        assert 401 in statuses, (
+            f"No failed-password response was returned: {statuses}"
+        )
+
+        attempts = (
+            db.table("nowv_login_attempts")
+            .select("attempt_key,failed_attempts,locked_until")
+            .eq("attempt_key", identifier_hash)
+            .execute()
+            .data
+        )
+        assert len(attempts) == 1, attempts
+        assert attempts[0]["failed_attempts"] == 5, attempts
+        assert attempts[0]["locked_until"] is not None, attempts
+
+        with TestClient(app) as client:
+            blocked = client.post(
+                "/api/v1/auth/login",
+                json={
+                    "identifier": username,
+                    "password": password,
+                },
+                headers={"Origin": origin},
+            )
+        assert blocked.status_code == 429, blocked.text
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            f"WHERE user_id = '{user_id}';\n"
+            "DELETE FROM public.nowv_login_attempts "
+            f"WHERE attempt_key = '{identifier_hash}';\n"
+            "DELETE FROM public.nowv_users "
+            f"WHERE nowv_id = '{user_id}';"
+        )
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Concurrent-failed-login cleanup failed: "
+                + cleanup.stderr
+            )
