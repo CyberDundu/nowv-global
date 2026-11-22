@@ -783,3 +783,81 @@ def test_concurrent_logout_and_session_renewal():
             pytest.fail(
                 "Concurrent logout cleanup failed: " + cleanup.stderr
             )
+
+
+def test_sessions_are_isolated_between_accounts():
+    origin = _trusted_origin()
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db = create_supabase_client(settings)
+    username_a = "it_" + secrets.token_hex(9)
+    username_b = "it_" + secrets.token_hex(9)
+    password = "NowV-Local-Integration-2026!"
+
+    try:
+        with TestClient(app) as client_a, TestClient(app) as client_b:
+            for client, username in (
+                (client_a, username_a),
+                (client_b, username_b),
+            ):
+                response = client.post(
+                    "/api/v1/auth/register",
+                    json={
+                        "username": username,
+                        "display_name": "Isolation Tester",
+                        "preferred_lang": "English",
+                        "password": password,
+                    },
+                    headers={"Origin": origin},
+                )
+                assert response.status_code == 201, response.text
+
+            user_b = (
+                db.table("nowv_users")
+                .select("nowv_id")
+                .eq("username", username_b)
+                .single()
+                .execute()
+                .data
+            )
+
+            response_a = client_a.get(
+                "/api/v1/auth/me",
+                params={"user_id": user_b["nowv_id"]},
+            )
+            assert response_a.status_code == 200, response_a.text
+            assert response_a.json()["user"]["username"] == username_a
+
+            response_b = client_b.get("/api/v1/auth/me")
+            assert response_b.status_code == 200, response_b.text
+            assert response_b.json()["user"]["username"] == username_b
+
+            logout = client_a.post(
+                "/api/v1/auth/logout-all",
+                headers={"Origin": origin},
+            )
+            assert logout.status_code == 200, logout.text
+            assert logout.json()["revoked_sessions"] == 1
+
+            assert client_a.get("/api/v1/auth/me").status_code == 401
+            response_b = client_b.get("/api/v1/auth/me")
+            assert response_b.status_code == 200, response_b.text
+            assert response_b.json()["user"]["username"] == username_b
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username IN ('{username_a}', '{username_b}')); "
+            "DELETE FROM public.nowv_users "
+            f"WHERE username IN ('{username_a}', '{username_b}');"
+        )
+        cleanup = subprocess.run(
+            [psql, "-d", db_url, "-X", "-v", "ON_ERROR_STOP=1",
+             "-c", cleanup_sql],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail("Account isolation cleanup failed: " + cleanup.stderr)
