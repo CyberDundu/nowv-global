@@ -1067,3 +1067,10 @@ def test_session_renewal_never_exceeds_absolute_expiry():
         )
         if cleanup.returncode != 0:
             pytest.fail("Expiry cap test cleanup failed: " + cleanup.stderr)
+
+
+def test_me_rejects_missing_session():
+    with TestClient(app) as client:
+        response = client.get("/api/v1/auth/me")
+
+    assert response.status_code == 401, response.text
