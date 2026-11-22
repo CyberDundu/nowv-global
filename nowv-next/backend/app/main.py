@@ -1,4 +1,7 @@
+import logging
+
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
@@ -6,10 +9,25 @@ from app.core.config import settings
 from app.core.middleware import RequestSizeLimitMiddleware
 
 
+logger = logging.getLogger(__name__)
+
 app = FastAPI(
     title=settings.app_name,
     debug=settings.debug,
 )
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_exception(request: Request, exc: Exception):
+    logger.exception(
+        "Unhandled API exception: %s %s",
+        request.method,
+        request.url.path,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error."},
+    )
 
 app.add_middleware(
     RequestSizeLimitMiddleware,
