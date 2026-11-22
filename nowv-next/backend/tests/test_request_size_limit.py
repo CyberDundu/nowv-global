@@ -1,0 +1,23 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_request_within_size_limit_is_processed():
+    response = TestClient(app).get("/health")
+    assert response.status_code == 200
+
+
+def test_oversized_request_is_rejected():
+    response = TestClient(app).post(
+        "/health",
+        content=b"x" * (64 * 1024 + 1),
+    )
+    assert response.status_code == 413
+    assert response.json()["detail"] == "Request body too large."
+
+
+def test_oversized_chunked_request_is_rejected():
+    chunks = iter([b"x" * 40_000, b"y" * 30_000])
+    response = TestClient(app).post("/health", content=chunks)
+    assert response.status_code == 413

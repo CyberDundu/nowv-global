@@ -3,11 +3,17 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
 from app.core.config import settings
+from app.core.middleware import RequestSizeLimitMiddleware
 
 
 app = FastAPI(
     title=settings.app_name,
     debug=settings.debug,
+)
+
+app.add_middleware(
+    RequestSizeLimitMiddleware,
+    max_body_size=64 * 1024,
 )
 
 @app.middleware("http")
