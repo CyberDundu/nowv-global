@@ -76,6 +76,8 @@ def test_registration_login_logout_round_trip():
             cookie_header = registered.headers.get("set-cookie", "").lower()
             assert "httponly" in cookie_header
             assert "samesite=lax" in cookie_header
+            assert ("secure" in cookie_header) == settings.session_cookie_secure
+            assert "path=/" in cookie_header
 
             rows = (
                 db.table("nowv_users")
@@ -110,6 +112,13 @@ def test_registration_login_logout_round_trip():
                 headers={"Origin": origin},
             )
             assert logged_out.status_code == 200
+            logout_cookie = logged_out.headers.get("set-cookie", "").lower()
+            assert f"{cookie_name}=" in logout_cookie
+            assert "max-age=0" in logout_cookie
+            assert "httponly" in logout_cookie
+            assert "samesite=lax" in logout_cookie
+            assert ("secure" in logout_cookie) == settings.session_cookie_secure
+            assert "path=/" in logout_cookie
 
             client.cookies.set(cookie_name, login_token)
             assert client.get("/api/v1/auth/me").status_code == 401
