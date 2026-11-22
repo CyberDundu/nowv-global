@@ -662,3 +662,106 @@ def test_concurrent_failed_logins_enforce_atomic_lockout():
                 "Concurrent-failed-login cleanup failed: "
                 + cleanup.stderr
             )
+
+
+
+def test_concurrent_logout_and_session_renewal():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    origin = _trusted_origin()
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    cookie_name = settings.session_cookie_name
+    username = "it_" + secrets.token_hex(9)
+    password = "NowV-Local-Integration-2026!"
+    db = create_supabase_client(settings)
+
+    try:
+        with TestClient(app) as client:
+            registered = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": username,
+                    "display_name": "Session Race",
+                    "preferred_lang": "en",
+                    "password": password,
+                },
+                headers={"Origin": origin},
+            )
+            assert registered.status_code == 201, registered.text
+            token = client.cookies.get(cookie_name)
+
+        assert token, "Registration did not issue a session cookie."
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        barrier = Barrier(2)
+
+        def race_request(action):
+            with TestClient(app) as client:
+                client.cookies.set(cookie_name, token)
+                barrier.wait(timeout=20)
+
+                if action == "logout":
+                    response = client.post(
+                        "/api/v1/auth/logout",
+                        headers={"Origin": origin},
+                    )
+                else:
+                    response = client.get("/api/v1/auth/me")
+
+                return response.status_code, response.text
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            logout_future = executor.submit(race_request, "logout")
+            renew_future = executor.submit(race_request, "renew")
+            logout_result = logout_future.result(timeout=60)
+            renew_result = renew_future.result(timeout=60)
+
+        assert logout_result[0] in {200, 204}, (
+            f"Logout failed: {logout_result}"
+        )
+        assert renew_result[0] in {200, 401}, (
+            f"Unexpected concurrent renewal result: {renew_result}"
+        )
+
+        with TestClient(app) as client:
+            client.cookies.set(cookie_name, token)
+            after_logout = client.get("/api/v1/auth/me")
+        assert after_logout.status_code == 401, (
+            "A revoked session authenticated after logout completed: "
+            + after_logout.text
+        )
+
+        sessions = (
+            db.table("nowv_user_sessions")
+            .select("token_hash,revoked_at")
+            .eq("token_hash", token_hash)
+            .execute()
+            .data
+        )
+        assert len(sessions) == 1, sessions
+        assert sessions[0]["revoked_at"] is not None, sessions
+
+    finally:
+        cleanup_sql = (
+            "DELETE FROM public.nowv_user_sessions "
+            "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+            f"WHERE username = '{username}');\n"
+            f"DELETE FROM public.nowv_users WHERE username = '{username}';"
+        )
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Concurrent logout cleanup failed: " + cleanup.stderr
+            )
