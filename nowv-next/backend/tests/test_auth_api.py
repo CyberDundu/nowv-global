@@ -95,8 +95,13 @@ class FakeSessions:
 class FakeRateLimiter:
     def __init__(self):
         self.blocked_scopes = set()
+        self.calls = []
 
     def check(self, *, scope, client_host):
+        self.calls.append({
+            "scope": scope,
+            "client_host": client_host,
+        })
         if scope in self.blocked_scopes:
             return RateLimitDecision(
                 allowed=False,
@@ -128,7 +133,7 @@ def client():
     )
     app.dependency_overrides[require_trusted_origin] = lambda: None
 
-    with TestClient(app) as test_client:
+    with TestClient(app, client=("192.0.2.55", 12345)) as test_client:
         yield test_client, repository, sessions, rate_limiter
 
     app.dependency_overrides.clear()
@@ -252,6 +257,28 @@ def test_login_rejects_wrong_password(client):
     assert response.status_code == 401
 
 
+
+
+def test_login_rate_limit_ignores_untrusted_forwarded_ip_headers(client):
+    test_client, _, _, rate_limiter = client
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "unknown_user",
+            "password": "WrongPassword123!",
+        },
+        headers={
+            "X-Forwarded-For": "203.0.113.77",
+            "Forwarded": "for=203.0.113.88;proto=https;host=attacker.example",
+        },
+    )
+
+    assert response.status_code == 401
+    assert rate_limiter.calls == [{
+        "scope": "auth_login",
+        "client_host": "192.0.2.55",
+    }]
 
 def test_login_rate_limit_returns_429_and_retry_after(client):
     test_client, _, _, rate_limiter = client
