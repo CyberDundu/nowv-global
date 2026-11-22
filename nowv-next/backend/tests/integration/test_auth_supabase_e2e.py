@@ -1238,3 +1238,149 @@ def test_registration_rate_limit_is_enforced_by_local_postgres(monkeypatch):
                 "Could not clean up temporary registration rate-limit data: "
                 + cleanup.stderr
             )
+
+
+def test_concurrent_rate_limit_consumption_is_atomic_in_local_postgres():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    assert settings.environment == "test"
+
+    api_host = urlsplit(settings.supabase_url).hostname
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db_host = urlsplit(db_url).hostname
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+
+    assert api_host in {"127.0.0.1", "localhost"}
+    assert db_host in {"127.0.0.1", "localhost"}
+
+    worker_count = 30
+    max_requests = 5
+    scope = "auth_login"
+    subject_hash = hashlib.sha256(
+        secrets.token_bytes(32)
+    ).hexdigest()
+
+    barrier = Barrier(worker_count)
+
+    consume_sql = (
+        "SELECT CASE WHEN allowed THEN 'allowed' ELSE 'blocked' END "
+        "FROM public.nowv_consume_rate_limit("
+        f"'{scope}', '{subject_hash}', {max_requests}, 60);"
+    )
+
+    cleanup_sql = (
+        "DELETE FROM public.nowv_rate_limits "
+        f"WHERE scope = '{scope}' "
+        f"AND subject_hash = '{subject_hash}';"
+    )
+
+    try:
+        def consume_at_same_time():
+            barrier.wait(timeout=30)
+
+            result = subprocess.run(
+                [
+                    psql,
+                    "-d", db_url,
+                    "-X",
+                    "-v", "ON_ERROR_STOP=1",
+                    "-A", "-t",
+                    "-c", consume_sql,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+
+            assert result.returncode == 0, (
+                "Rate-limit RPC failed: " + result.stderr
+            )
+
+            outcome = result.stdout.strip()
+
+            assert outcome in {"allowed", "blocked"}, (
+                f"Unexpected RPC response: {result.stdout!r}"
+            )
+
+            return outcome
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(consume_at_same_time)
+                for _ in range(worker_count)
+            ]
+
+            outcomes = [
+                future.result(timeout=90)
+                for future in futures
+            ]
+
+        assert outcomes.count("allowed") == max_requests, (
+            f"Expected {max_requests} allowed requests; "
+            f"got {outcomes.count('allowed')}."
+        )
+
+        assert outcomes.count("blocked") == (
+            worker_count - max_requests
+        ), (
+            f"Unexpected blocked-request count: "
+            f"{outcomes.count('blocked')}."
+        )
+
+        verification_sql = (
+            "SELECT COUNT(*)::text || '|' || "
+            "MAX(request_count)::text "
+            "FROM public.nowv_rate_limits "
+            f"WHERE scope = '{scope}' "
+            f"AND subject_hash = '{subject_hash}';"
+        )
+
+        verification = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-A", "-t",
+                "-c", verification_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+        assert verification.returncode == 0, (
+            "Could not verify database counter: "
+            + verification.stderr
+        )
+
+        stored_state = verification.stdout.strip()
+
+        assert stored_state == "1|6", (
+            "Expected exactly one rate-limit record with "
+            f"counter 6; database returned {stored_state!r}."
+        )
+
+    finally:
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Could not clean up concurrent rate-limit test data: "
+                + cleanup.stderr
+            )
