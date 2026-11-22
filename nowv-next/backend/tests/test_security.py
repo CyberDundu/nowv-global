@@ -14,6 +14,21 @@ def test_password_hash_and_verification():
     assert verify_password(password, stored_hash)
 
 
+def test_password_hash_uses_argon2id():
+    stored_hash = hash_password("Test-Only-Password-123!")
+    assert stored_hash.startswith("$argon2id$")
+
+
+def test_identical_passwords_produce_independent_hashes():
+    password = "Test-Only-Password-123!"
+    first_hash = hash_password(password)
+    second_hash = hash_password(password)
+
+    assert first_hash != second_hash
+    assert verify_password(password, first_hash)
+    assert verify_password(password, second_hash)
+
+
 def test_wrong_password_is_rejected():
     stored_hash = hash_password("Test-Only-Password-123!")
 
