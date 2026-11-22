@@ -25,8 +25,23 @@ def test_production_accepts_secure_cookie():
     config = Settings(
         environment="production",
         session_cookie_secure=True,
+        rate_limit_hmac_secret="test-rate-limit-secret-32-bytes-minimum",
     )
     assert config.session_cookie_secure is True
+    assert config.rate_limit_hmac_secret is not None
+
+
+def test_production_requires_rate_limit_hmac_secret():
+    with pytest.raises(ValidationError):
+        Settings(
+            environment="production",
+            session_cookie_secure=True,
+        )
+
+
+def test_rate_limit_hmac_secret_must_be_at_least_32_bytes():
+    with pytest.raises(ValidationError):
+        Settings(rate_limit_hmac_secret="too-short")
 
 
 def test_production_rejects_debug_mode():

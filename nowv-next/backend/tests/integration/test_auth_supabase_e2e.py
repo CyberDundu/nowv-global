@@ -18,6 +18,19 @@ from fastapi.testclient import TestClient
 from app.core.config import settings
 from app.core.supabase import create_supabase_client
 from app.main import app
+from app.services.rate_limits import RateLimitService
+
+
+@pytest.fixture(autouse=True)
+def integration_rate_limits(monkeypatch):
+    monkeypatch.setattr(
+        RateLimitService,
+        "LIMITS",
+        {
+            "auth_login": (1000, 60),
+            "auth_register": (1000, 3600),
+        },
+    )
 
 
 def _trusted_origin():
@@ -52,7 +65,7 @@ def test_registration_login_logout_round_trip():
     )
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             registered = client.post(
                 "/api/v1/auth/register",
                 json={
@@ -207,7 +220,7 @@ def test_auth_failure_paths_and_login_lockout():
     attempt_key = None
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             registered = client.post(
                 "/api/v1/auth/register",
                 json={
@@ -353,7 +366,7 @@ def test_concurrent_registration_same_username():
     db = create_supabase_client(settings)
 
     def register_at_same_time():
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             barrier.wait(timeout=20)
             return client.post(
                 "/api/v1/auth/register",
@@ -459,7 +472,7 @@ def test_concurrent_logins_create_independent_sessions():
 
     try:
         # Create the account before starting concurrent login requests.
-        with TestClient(app) as seed_client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as seed_client:
             registered = seed_client.post(
                 "/api/v1/auth/register",
                 json={
@@ -483,7 +496,7 @@ def test_concurrent_logins_create_independent_sessions():
         user_id = users[0]["nowv_id"]
 
         def login_at_same_time():
-            with TestClient(app) as client:
+            with TestClient(app, client=("127.0.0.1", 12345)) as client:
                 barrier.wait(timeout=20)
 
                 response = client.post(
@@ -585,7 +598,7 @@ def test_concurrent_failed_logins_enforce_atomic_lockout():
     wrong_password = "Definitely-Wrong-Password-2026!"
     db = create_supabase_client(settings)
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
         registered = client.post(
             "/api/v1/auth/register",
             json={
@@ -614,7 +627,7 @@ def test_concurrent_failed_logins_enforce_atomic_lockout():
     barrier = Barrier(worker_count)
 
     def submit_wrong_password():
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             barrier.wait(timeout=20)
             response = client.post(
                 "/api/v1/auth/login",
@@ -653,7 +666,7 @@ def test_concurrent_failed_logins_enforce_atomic_lockout():
         assert attempts[0]["failed_attempts"] == 5, attempts
         assert attempts[0]["locked_until"] is not None, attempts
 
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             blocked = client.post(
                 "/api/v1/auth/login",
                 json={
@@ -706,7 +719,7 @@ def test_concurrent_logout_and_session_renewal():
     db = create_supabase_client(settings)
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             registered = client.post(
                 "/api/v1/auth/register",
                 json={
@@ -725,7 +738,7 @@ def test_concurrent_logout_and_session_renewal():
         barrier = Barrier(2)
 
         def race_request(action):
-            with TestClient(app) as client:
+            with TestClient(app, client=("127.0.0.1", 12345)) as client:
                 client.cookies.set(cookie_name, token)
                 barrier.wait(timeout=20)
 
@@ -752,7 +765,7 @@ def test_concurrent_logout_and_session_renewal():
             f"Unexpected concurrent renewal result: {renew_result}"
         )
 
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             client.cookies.set(cookie_name, token)
             after_logout = client.get("/api/v1/auth/me")
         assert after_logout.status_code == 401, (
@@ -805,7 +818,7 @@ def test_sessions_are_isolated_between_accounts():
     password = "NowV-Local-Integration-2026!"
 
     try:
-        with TestClient(app) as client_a, TestClient(app) as client_b:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client_a, TestClient(app, client=("127.0.0.1", 12345)) as client_b:
             for client, username in (
                 (client_a, username_a),
                 (client_b, username_b),
@@ -885,7 +898,7 @@ def test_login_rejects_attacker_chosen_session_token():
     attacker_token = "attacker-controlled-session-token"
 
     try:
-        with TestClient(app) as victim:
+        with TestClient(app, client=("127.0.0.1", 12345)) as victim:
             registered = victim.post(
                 "/api/v1/auth/register",
                 json={
@@ -916,7 +929,7 @@ def test_login_rejects_attacker_chosen_session_token():
 
             assert victim.get("/api/v1/auth/me").status_code == 200
 
-        with TestClient(app) as attacker:
+        with TestClient(app, client=("127.0.0.1", 12345)) as attacker:
             attacker.cookies.set(cookie_name, attacker_token)
             rejected = attacker.get("/api/v1/auth/me")
             assert rejected.status_code == 401, rejected.text
@@ -958,7 +971,7 @@ def test_expired_sessions_are_rejected(expires_delta, absolute_delta):
     cookie_name = settings.session_cookie_name
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             registered = client.post(
                 "/api/v1/auth/register",
                 json={
@@ -1015,7 +1028,7 @@ def test_session_renewal_never_exceeds_absolute_expiry():
     cookie_name = settings.session_cookie_name
 
     try:
-        with TestClient(app) as client:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
             registered = client.post(
                 "/api/v1/auth/register",
                 json={
@@ -1079,7 +1092,7 @@ def test_session_renewal_never_exceeds_absolute_expiry():
 
 
 def test_me_rejects_missing_session():
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
         response = client.get("/api/v1/auth/me")
 
     assert response.status_code == 401, response.text
@@ -1088,7 +1101,7 @@ def test_me_rejects_missing_session():
 def test_protected_auth_routes_reject_missing_session():
     origin = _trusted_origin()
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
         headers = {"Origin": origin}
 
         claim = client.post(
@@ -1109,3 +1122,119 @@ def test_protected_auth_routes_reject_missing_session():
             headers=headers,
         )
         assert logout.status_code == 200, logout.text
+
+
+def test_login_rate_limit_is_enforced_by_local_postgres(monkeypatch):
+    monkeypatch.setitem(RateLimitService.LIMITS, "auth_login", (3, 60))
+
+    origin = _trusted_origin()
+    client_ip = f"198.51.100.{secrets.randbelow(254) + 1}"
+    test_identifier = "rate_limit_" + secrets.token_hex(8)
+
+    with TestClient(app, client=(client_ip, 12345)) as client:
+        responses = [
+            client.post(
+                "/api/v1/auth/login",
+                json={
+                    "identifier": test_identifier,
+                    "password": "WrongPassword123!",
+                },
+                headers={"Origin": origin},
+            )
+            for _ in range(3)
+        ]
+
+        assert [response.status_code for response in responses] == [
+            401, 401, 401
+        ]
+
+        blocked = client.post(
+            "/api/v1/auth/login",
+            json={
+                "identifier": test_identifier,
+                "password": "WrongPassword123!",
+            },
+            headers={"Origin": origin},
+        )
+
+        assert blocked.status_code == 429
+        assert int(blocked.headers["retry-after"]) > 0
+
+def test_registration_rate_limit_is_enforced_by_local_postgres(monkeypatch):
+    monkeypatch.setitem(RateLimitService.LIMITS, "auth_register", (2, 3600))
+
+    origin = _trusted_origin()
+    client_ip = f"198.51.100.{secrets.randbelow(254) + 1}"
+    usernames = ["rl_" + secrets.token_hex(8) for _ in range(3)]
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+
+    secret = settings.rate_limit_hmac_secret
+    assert secret is not None
+    subject_hash = RateLimitService(
+        repository=None,
+        secret=secret.get_secret_value(),
+    ).identity_hash(client_ip)
+
+    username_list = ", ".join(f"'{username}'" for username in usernames)
+    cleanup_sql = (
+        "DELETE FROM public.nowv_user_sessions "
+        "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username IN ({username_list}));\n"
+        "DELETE FROM public.nowv_users "
+        f"WHERE username IN ({username_list});\n"
+        "DELETE FROM public.nowv_rate_limits "
+        "WHERE scope = 'auth_register' "
+        f"AND subject_hash = '{subject_hash}';"
+    )
+
+    try:
+        with TestClient(app, client=(client_ip, 12345)) as client:
+            responses = [
+                client.post(
+                    "/api/v1/auth/register",
+                    json={
+                        "username": username,
+                        "display_name": "Rate Limit Tester",
+                        "preferred_lang": "English",
+                        "password": "NowV-Local-Integration-2026!",
+                    },
+                    headers={"Origin": origin},
+                )
+                for username in usernames[:2]
+            ]
+
+            assert [response.status_code for response in responses] == [
+                201, 201
+            ], [response.text for response in responses]
+
+            blocked = client.post(
+                "/api/v1/auth/register",
+                json={
+                    "username": usernames[2],
+                    "display_name": "Rate Limit Tester",
+                    "preferred_lang": "English",
+                    "password": "NowV-Local-Integration-2026!",
+                },
+                headers={"Origin": origin},
+            )
+
+            assert blocked.status_code == 429, blocked.text
+            assert int(blocked.headers["retry-after"]) > 0
+
+    finally:
+        cleanup = subprocess.run(
+            [
+                psql, "-d", db_url, "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Could not clean up temporary registration rate-limit data: "
+                + cleanup.stderr
+            )

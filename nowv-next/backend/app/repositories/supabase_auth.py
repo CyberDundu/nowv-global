@@ -176,3 +176,50 @@ class SupabaseAuthRepository:
                 {"p_attempt_key": attempt_key},
             ).execute()
         )
+
+    def consume_rate_limit(
+        self,
+        *,
+        scope: str,
+        subject_hash: str,
+        max_requests: int,
+        window_seconds: int,
+    ) -> dict:
+        data = self._data(
+            self.client.rpc(
+                "nowv_consume_rate_limit",
+                {
+                    "p_scope": scope,
+                    "p_subject_hash": subject_hash,
+                    "p_max_requests": max_requests,
+                    "p_window_seconds": window_seconds,
+                },
+            ).execute()
+        )
+
+        if not isinstance(data, list) or len(data) != 1:
+            raise RuntimeError("Invalid rate-limit response.")
+
+        result = data[0]
+        if not isinstance(result, dict):
+            raise RuntimeError("Invalid rate-limit response.")
+
+        allowed = result.get("allowed")
+        remaining = result.get("remaining")
+        retry_after = result.get("retry_after_seconds")
+        reset_at = result.get("reset_at")
+
+        if (
+            not isinstance(allowed, bool)
+            or not isinstance(remaining, int)
+            or not isinstance(retry_after, int)
+            or (reset_at is not None and not isinstance(reset_at, str))
+        ):
+            raise RuntimeError("Invalid rate-limit response.")
+
+        return {
+            "allowed": allowed,
+            "remaining": remaining,
+            "retry_after_seconds": retry_after,
+            "reset_at": reset_at,
+        }

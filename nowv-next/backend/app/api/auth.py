@@ -4,6 +4,8 @@ from app.api.dependencies import (
     get_auth_service,
     get_current_session,
     get_session_service,
+    require_login_rate_limit,
+    require_register_rate_limit,
     require_trusted_origin,
 )
 from app.api.schemas import (
@@ -61,6 +63,7 @@ def register(
     request: Request,
     response: Response,
     _: None = Depends(require_trusted_origin),
+    __: None = Depends(require_register_rate_limit),
     auth: AuthService = Depends(get_auth_service),
     sessions: SessionService = Depends(get_session_service),
 ):
@@ -102,6 +105,7 @@ def login(
     request: Request,
     response: Response,
     _: None = Depends(require_trusted_origin),
+    __: None = Depends(require_login_rate_limit),
     auth: AuthService = Depends(get_auth_service),
     sessions: SessionService = Depends(get_session_service),
 ):

@@ -7,12 +7,14 @@ from app.api.dependencies import (
     get_auth_service,
     get_current_session,
     get_session_service,
+    get_rate_limit_service,
     require_trusted_origin,
 )
 from app.core.config import settings
 from app.main import app
 from app.services.auth import AuthService
 from app.services.sessions import CreatedSession, SessionRecord
+from app.services.rate_limits import RateLimitDecision
 
 
 class FakeRepository:
@@ -90,27 +92,50 @@ class FakeSessions:
         return 2
 
 
+class FakeRateLimiter:
+    def __init__(self):
+        self.blocked_scopes = set()
+
+    def check(self, *, scope, client_host):
+        if scope in self.blocked_scopes:
+            return RateLimitDecision(
+                allowed=False,
+                remaining=0,
+                retry_after_seconds=37,
+                reset_at=None,
+            )
+
+        return RateLimitDecision(
+            allowed=True,
+            remaining=10,
+            retry_after_seconds=0,
+            reset_at=None,
+        )
+
+
 @pytest.fixture
 def client():
     repository = FakeRepository()
     sessions = FakeSessions()
+    rate_limiter = FakeRateLimiter()
     auth = AuthService(repository)
 
     app.dependency_overrides[get_auth_service] = lambda: auth
     app.dependency_overrides[get_session_service] = lambda: sessions
+    app.dependency_overrides[get_rate_limit_service] = lambda: rate_limiter
     app.dependency_overrides[get_current_session] = (
         lambda: sessions.authenticate_session("test-session-token")
     )
     app.dependency_overrides[require_trusted_origin] = lambda: None
 
     with TestClient(app) as test_client:
-        yield test_client, repository, sessions
+        yield test_client, repository, sessions, rate_limiter
 
     app.dependency_overrides.clear()
 
 
 def test_register_creates_account_and_http_only_cookie(client):
-    test_client, _, _ = client
+    test_client, _, _, _ = client
 
     response = test_client.post(
         "/api/v1/auth/register",
@@ -132,7 +157,7 @@ def test_register_creates_account_and_http_only_cookie(client):
 
 
 def test_login_accepts_username(client):
-    test_client, _, _ = client
+    test_client, _, _, _ = client
 
     test_client.post(
         "/api/v1/auth/register",
@@ -157,7 +182,7 @@ def test_login_accepts_username(client):
 
 
 def test_current_user_returns_authenticated_account(client):
-    test_client, repository, _ = client
+    test_client, repository, _, _ = client
 
     repository.users["NOWV-API1234"] = {
         "nowv_id": "NOWV-API1234",
@@ -180,7 +205,7 @@ def test_current_user_returns_authenticated_account(client):
 
 
 def test_logout_revokes_current_cookie_session(client):
-    test_client, _, sessions = client
+    test_client, _, sessions, _ = client
 
     test_client.cookies.set(
         settings.session_cookie_name,
@@ -194,7 +219,7 @@ def test_logout_revokes_current_cookie_session(client):
 
 
 def test_logout_all_uses_authenticated_user_id(client):
-    test_client, _, sessions = client
+    test_client, _, sessions, _ = client
 
     response = test_client.post("/api/v1/auth/logout-all")
 
@@ -204,7 +229,7 @@ def test_logout_all_uses_authenticated_user_id(client):
 
 
 def test_login_rejects_wrong_password(client):
-    test_client, _, _ = client
+    test_client, _, _, _ = client
 
     test_client.post(
         "/api/v1/auth/register",
@@ -225,3 +250,38 @@ def test_login_rejects_wrong_password(client):
     )
 
     assert response.status_code == 401
+
+
+
+def test_login_rate_limit_returns_429_and_retry_after(client):
+    test_client, _, _, rate_limiter = client
+    rate_limiter.blocked_scopes.add("auth_login")
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "yahya_api",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "37"
+
+
+def test_register_rate_limit_returns_429_and_retry_after(client):
+    test_client, _, _, rate_limiter = client
+    rate_limiter.blocked_scopes.add("auth_register")
+
+    response = test_client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "yahya_api",
+            "display_name": "Yahya",
+            "preferred_lang": "English",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "37"

@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     # Server-side Supabase credentials.
     supabase_url: str | None = None
     supabase_service_key: SecretStr | None = Field(default=None, repr=False)
+    # Stable secret used to HMAC-hash rate-limit client identities.
+    rate_limit_hmac_secret: SecretStr | None = Field(default=None, repr=False)
 
     # Authentication session policies.
     session_absolute_lifetime_days: int = Field(default=30, ge=1, le=365)
@@ -66,7 +68,13 @@ class Settings(BaseSettings):
         if self.session_cookie_samesite == "none" and not self.session_cookie_secure:
             raise ValueError("SameSite=None requires Secure cookies.")
 
+        if self.rate_limit_hmac_secret is not None:
+            secret = self.rate_limit_hmac_secret.get_secret_value()
+            if len(secret.encode("utf-8")) < 32:
+                raise ValueError("Rate-limit HMAC secret must be at least 32 bytes.")
         if self.environment == "production":
+            if self.rate_limit_hmac_secret is None:
+                raise ValueError("Production requires a rate-limit HMAC secret.")
             if not self.session_cookie_secure:
                 raise ValueError("Production requires Secure session cookies.")
             if self.debug:

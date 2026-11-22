@@ -25,6 +25,7 @@ set +a
 : "${DB_URL:?Missing local DB_URL}"
 : "${SERVICE_ROLE_KEY:?Missing local service key}"
 
+export NOWV_RATE_LIMIT_HMAC_SECRET="local-integration-rate-limit-secret-2026"
 export NOWV_ENVIRONMENT=test
 export NOWV_SUPABASE_URL="$API_URL"
 export NOWV_SUPABASE_SERVICE_KEY="$SERVICE_ROLE_KEY"

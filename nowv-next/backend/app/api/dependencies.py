@@ -1,7 +1,7 @@
 from functools import lru_cache
 from datetime import timedelta
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
 from app.core.config import settings
 from app.core.supabase import create_supabase_client
@@ -75,3 +75,72 @@ def get_current_session(request: Request):
         raise HTTPException(status_code=401, detail="Session expired or invalid.")
 
     return session
+
+
+def get_rate_limit_service():
+    from app.services.rate_limits import RateLimitService
+
+    secret = settings.rate_limit_hmac_secret
+    if secret is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Rate-limit service is not configured.",
+        )
+
+    try:
+        repository = SupabaseAuthRepository(get_supabase_client())
+        return RateLimitService(
+            repository,
+            secret=secret.get_secret_value(),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Rate-limit service is unavailable.",
+        ) from exc
+
+
+def _enforce_rate_limit(
+    request: Request,
+    service,
+    scope: str,
+) -> None:
+    if request.client is None or not request.client.host:
+        raise HTTPException(
+            status_code=503,
+            detail="Client identity is unavailable.",
+        )
+
+    try:
+        decision = service.check(
+            scope=scope,
+            client_host=request.client.host,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Rate-limit service is unavailable.",
+        ) from exc
+
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Try again later.",
+            headers={
+                "Retry-After": str(max(1, decision.retry_after_seconds))
+            },
+        )
+
+
+def require_login_rate_limit(
+    request: Request,
+    service=Depends(get_rate_limit_service),
+) -> None:
+    _enforce_rate_limit(request, service, "auth_login")
+
+
+def require_register_rate_limit(
+    request: Request,
+    service=Depends(get_rate_limit_service),
+) -> None:
+    _enforce_rate_limit(request, service, "auth_register")
