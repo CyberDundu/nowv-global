@@ -117,14 +117,32 @@ def test_registration_login_logout_round_trip():
             assert client.get("/api/v1/auth/me").status_code == 200
 
             client.cookies.set(cookie_name, registration_token)
+            assert client.get("/api/v1/auth/me").status_code == 200
+
+            second_login = client.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
+                headers={"Origin": origin},
+            )
+            assert second_login.status_code == 200, second_login.text
+            from http.cookies import SimpleCookie
+
+            response_cookie = SimpleCookie()
+            response_cookie.load(second_login.headers.get("set-cookie", ""))
+            assert cookie_name in response_cookie
+            second_login_token = response_cookie[cookie_name].value
+            assert second_login_token
+            assert second_login_token not in (registration_token, login_token)
+
+            client.cookies.set(cookie_name, registration_token)
             all_logged_out = client.post(
                 "/api/v1/auth/logout-all",
                 headers={"Origin": origin},
             )
             assert all_logged_out.status_code == 200
-            assert all_logged_out.json()["revoked_sessions"] == 1
+            assert all_logged_out.json()["revoked_sessions"] == 2
 
-            for token in (registration_token, login_token):
+            for token in (registration_token, login_token, second_login_token):
                 client.cookies.set(cookie_name, token)
                 assert client.get("/api/v1/auth/me").status_code == 401
 
@@ -135,7 +153,7 @@ def test_registration_login_logout_round_trip():
                 .execute()
                 .data
             )
-            assert len(sessions) == 2
+            assert len(sessions) == 3
             assert all(row["revoked_at"] is not None for row in sessions)
 
     finally:
