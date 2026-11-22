@@ -1,0 +1,108 @@
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings, settings
+
+
+def test_default_session_policy():
+    assert settings.session_absolute_lifetime_days == 30
+    assert settings.session_inactivity_timeout_days == 7
+    assert settings.session_cookie_httponly is True
+    assert settings.session_cookie_samesite == "lax"
+
+
+def test_development_allows_local_http():
+    config = Settings(environment="development")
+    assert config.session_cookie_secure is False
+
+
+def test_production_rejects_insecure_cookie():
+    with pytest.raises(ValidationError):
+        Settings(environment="production")
+
+
+def test_production_accepts_secure_cookie():
+    config = Settings(
+        environment="production",
+        session_cookie_secure=True,
+    )
+    assert config.session_cookie_secure is True
+
+
+def test_production_rejects_debug_mode():
+    with pytest.raises(ValidationError):
+        Settings(
+            environment="production",
+            session_cookie_secure=True,
+            debug=True,
+        )
+
+
+def test_inactivity_cannot_exceed_absolute_lifetime():
+    with pytest.raises(ValidationError):
+        Settings(
+            session_absolute_lifetime_days=5,
+            session_inactivity_timeout_days=7,
+        )
+
+
+def test_http_only_cookie_is_required():
+    with pytest.raises(ValidationError):
+        Settings(session_cookie_httponly=False)
+
+
+def test_samesite_none_requires_secure_cookie():
+    with pytest.raises(ValidationError):
+        Settings(session_cookie_samesite="none")
+
+
+def test_supabase_settings_are_optional():
+    config = Settings(_env_file=None)
+
+    assert config.supabase_url is None
+    assert config.supabase_service_key is None
+    assert config.supabase_configured is False
+
+
+def test_supabase_settings_must_be_configured_together():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            supabase_url="https://example.supabase.co",
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            supabase_service_key="test-secret",
+        )
+
+
+def test_supabase_configuration_accepts_valid_credentials():
+    config = Settings(
+        _env_file=None,
+        supabase_url="https://example.supabase.co",
+        supabase_service_key="test-secret",
+    )
+
+    assert config.supabase_configured is True
+    assert config.supabase_service_key.get_secret_value() == "test-secret"
+    assert "test-secret" not in repr(config)
+
+
+def test_supabase_url_must_be_http_or_https():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            supabase_url="file:///tmp/supabase",
+            supabase_service_key="test-secret",
+        )
+
+
+def test_supabase_url_cannot_contain_embedded_credentials():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            supabase_url="https://user:password@example.supabase.co",
+            supabase_service_key="test-secret",
+        )

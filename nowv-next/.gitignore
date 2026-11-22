@@ -1,0 +1,25 @@
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local backups and database dumps
+backups/
+*.dump
+
+# Editor files
+.vscode/
+.idea/
+.DS_Store
+/backend/app/core/config.py.pre-origin-fix

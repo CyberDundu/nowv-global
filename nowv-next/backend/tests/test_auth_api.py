@@ -1,0 +1,227 @@
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api.dependencies import (
+    get_auth_service,
+    get_current_session,
+    get_session_service,
+    require_trusted_origin,
+)
+from app.core.config import settings
+from app.main import app
+from app.services.auth import AuthService
+from app.services.sessions import CreatedSession, SessionRecord
+
+
+class FakeRepository:
+    def __init__(self):
+        self.users = {}
+
+    def username_exists(self, username):
+        return any(
+            u.get("username") == username for u in self.users.values()
+        )
+
+    def create_user(self, **kwargs):
+        user = {"nowv_id": "NOWV-API1234", **kwargs}
+        self.users[user["nowv_id"]] = user
+        return user
+
+    def get_user_by_id(self, user_id):
+        return self.users.get(user_id)
+
+    def get_user_by_identifier(self, identifier):
+        for user in self.users.values():
+            if user["nowv_id"] == identifier:
+                return user
+            if user.get("username") == identifier:
+                return user
+        return None
+
+    def update_password_hash(self, **kwargs):
+        pass
+
+    def claim_username(self, *, user_id, username):
+        self.users[user_id]["username"] = username
+
+    def is_login_locked(self, key):
+        return False
+
+    def record_failed_login(self, key):
+        pass
+
+    def reset_login_attempts(self, key):
+        pass
+
+
+class FakeSessions:
+    def __init__(self):
+        self.revoked_tokens = []
+        self.revoked_users = []
+
+    def create_session(self, user_id, **kwargs):
+        now = datetime.now(timezone.utc)
+        return CreatedSession(
+            session_id="00000000-0000-0000-0000-000000000001",
+            token="test-session-token",
+            expires_at=now + timedelta(days=7),
+            absolute_expires_at=now + timedelta(days=30),
+        )
+
+    def authenticate_session(self, token):
+        if token != "test-session-token":
+            return None
+        now = datetime.now(timezone.utc)
+        return SessionRecord(
+            session_id="00000000-0000-0000-0000-000000000001",
+            user_id="NOWV-API1234",
+            expires_at=now + timedelta(days=7),
+            absolute_expires_at=now + timedelta(days=30),
+        )
+
+    def revoke_current_session(self, token):
+        self.revoked_tokens.append(token)
+        return True
+
+    def revoke_all_sessions(self, user_id):
+        self.revoked_users.append(user_id)
+        return 2
+
+
+@pytest.fixture
+def client():
+    repository = FakeRepository()
+    sessions = FakeSessions()
+    auth = AuthService(repository)
+
+    app.dependency_overrides[get_auth_service] = lambda: auth
+    app.dependency_overrides[get_session_service] = lambda: sessions
+    app.dependency_overrides[get_current_session] = (
+        lambda: sessions.authenticate_session("test-session-token")
+    )
+    app.dependency_overrides[require_trusted_origin] = lambda: None
+
+    with TestClient(app) as test_client:
+        yield test_client, repository, sessions
+
+    app.dependency_overrides.clear()
+
+
+def test_register_creates_account_and_http_only_cookie(client):
+    test_client, _, _ = client
+
+    response = test_client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "yahya_api",
+            "display_name": "Yahya",
+            "preferred_lang": "English",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["user"]["username"] == "yahya_api"
+
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie
+    assert "samesite=lax" in cookie
+    assert settings.session_cookie_name in cookie
+
+
+def test_login_accepts_username(client):
+    test_client, _, _ = client
+
+    test_client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "yahya_api",
+            "display_name": "Yahya",
+            "preferred_lang": "English",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "yahya_api",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["user"]["username"] == "yahya_api"
+
+
+def test_current_user_returns_authenticated_account(client):
+    test_client, repository, _ = client
+
+    repository.users["NOWV-API1234"] = {
+        "nowv_id": "NOWV-API1234",
+        "username": "yahya_api",
+        "display_name": "Yahya",
+        "preferred_lang": "English",
+        "password_hash": "test-only-hash",
+    }
+
+    test_client.cookies.set(
+        settings.session_cookie_name,
+        "test-session-token",
+    )
+    response = test_client.get("/api/v1/auth/me")
+
+    assert response.status_code == 200
+    assert response.json()["user"]["username"] == "yahya_api"
+    assert "nowv_id" not in response.json()["user"]
+    assert "password_hash" not in response.json()["user"]
+
+
+def test_logout_revokes_current_cookie_session(client):
+    test_client, _, sessions = client
+
+    test_client.cookies.set(
+        settings.session_cookie_name,
+        "test-session-token",
+    )
+    response = test_client.post("/api/v1/auth/logout")
+
+    assert response.status_code == 200
+    assert sessions.revoked_tokens == ["test-session-token"]
+    assert settings.session_cookie_name in response.headers["set-cookie"]
+
+
+def test_logout_all_uses_authenticated_user_id(client):
+    test_client, _, sessions = client
+
+    response = test_client.post("/api/v1/auth/logout-all")
+
+    assert response.status_code == 200
+    assert response.json()["revoked_sessions"] == 2
+    assert sessions.revoked_users == ["NOWV-API1234"]
+
+
+def test_login_rejects_wrong_password(client):
+    test_client, _, _ = client
+
+    test_client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "yahya_api",
+            "display_name": "Yahya",
+            "preferred_lang": "English",
+            "password": "StrongPassword123!",
+        },
+    )
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "yahya_api",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 401
