@@ -157,6 +157,7 @@ class AuthService:
         user = self.repository.get_user_by_identifier(normalized)
         attempt_key = self._attempt_key(normalized, user)
 
+        # Fast rejection before waiting for password-processing capacity.
         if self.repository.is_login_locked(attempt_key):
             raise LoginLockedError
 
@@ -168,10 +169,33 @@ class AuthService:
 
         # Always perform Argon2 verification, including unknown accounts.
         hash_to_check = stored_hash or DUMMY_PASSWORD_HASH
-        valid = verify_password(password, hash_to_check)
 
-        if user is None or not stored_hash or not valid:
+        def recheck_lockout() -> None:
+            if self.repository.is_login_locked(attempt_key):
+                raise LoginLockedError
+
+        def record_failure() -> None:
             self.repository.record_failed_login(attempt_key)
+
+        def reset_attempts() -> None:
+            self.repository.reset_login_attempts(attempt_key)
+
+        valid = verify_password(
+            password,
+            hash_to_check,
+            before_verify=recheck_lockout,
+            on_failure=record_failure,
+            on_success=(
+                reset_attempts
+                if user is not None and stored_hash
+                else record_failure
+            ),
+        )
+
+        if user is None or not stored_hash:
+            raise InvalidCredentialsError
+
+        if not valid:
             raise InvalidCredentialsError
 
         if password_hash_needs_upgrade(stored_hash):
@@ -181,7 +205,6 @@ class AuthService:
                 new_hash=hash_password(password),
             )
 
-        self.repository.reset_login_attempts(attempt_key)
         return AuthResult(
             user_id=user["nowv_id"],
             profile=self.public_user(user),

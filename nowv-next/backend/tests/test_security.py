@@ -88,6 +88,43 @@ def test_password_operations_reject_when_capacity_is_exhausted(operation):
             security._password_slots.release()
 
 
+
+@pytest.mark.parametrize(
+    ("password", "expected", "terminal_event"),
+    [
+        ("Wrong-Capacity-Password-123!", False, "failure"),
+        ("Capacity-Callback-Password-123!", True, "success"),
+    ],
+)
+def test_password_callbacks_run_inside_capacity_slot(
+    password, expected, terminal_event
+):
+    stored_hash = security.hash_password(
+        "Capacity-Callback-Password-123!"
+    )
+    assert security._password_slots.acquire(blocking=False)
+
+    events = []
+
+    def record_event(name):
+        assert not security._password_slots.acquire(blocking=False)
+        events.append(name)
+
+    try:
+        result = security.verify_password(
+            password,
+            stored_hash,
+            before_verify=lambda: record_event("before"),
+            on_failure=lambda: record_event("failure"),
+            on_success=lambda: record_event("success"),
+        )
+    finally:
+        security._password_slots.release()
+
+    assert result is expected
+    assert events == ["before", terminal_event]
+
+
 def test_session_token_generation():
     from app.core.security import generate_session_token
 

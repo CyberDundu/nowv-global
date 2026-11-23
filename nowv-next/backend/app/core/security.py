@@ -4,6 +4,7 @@ import secrets
 
 from contextlib import contextmanager
 from threading import BoundedSemaphore
+from typing import Callable
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import (
@@ -76,18 +77,50 @@ def hash_password(password: str) -> str:
         return password_hasher.hash(password)
 
 
-def verify_password(password: str, stored_hash: str) -> bool:
-    if not isinstance(password, str) or not password:
+def verify_password(
+    password: str,
+    stored_hash: str,
+    *,
+    before_verify: Callable[[], None] | None = None,
+    on_failure: Callable[[], None] | None = None,
+    on_success: Callable[[], None] | None = None,
+) -> bool:
+    callbacks_present = any(
+        callback is not None
+        for callback in (before_verify, on_failure, on_success)
+    )
+
+    invalid_input = (
+        not isinstance(password, str)
+        or not password
+        or not isinstance(stored_hash, str)
+        or not stored_hash
+    )
+
+    if invalid_input and not callbacks_present:
         return False
 
-    if not isinstance(stored_hash, str) or not stored_hash:
-        return False
+    with _password_work_slot():
+        if before_verify is not None:
+            before_verify()
 
-    try:
-        with _password_work_slot():
-            return password_hasher.verify(stored_hash, password)
-    except (VerifyMismatchError, VerificationError, InvalidHashError):
-        return False
+        if invalid_input:
+            if on_failure is not None:
+                on_failure()
+            return False
+
+        try:
+            valid = password_hasher.verify(stored_hash, password)
+        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            valid = False
+
+        if valid:
+            if on_success is not None:
+                on_success()
+        elif on_failure is not None:
+            on_failure()
+
+        return valid
 
 
 def password_hash_needs_upgrade(stored_hash: str) -> bool:

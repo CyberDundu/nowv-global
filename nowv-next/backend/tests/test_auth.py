@@ -1,6 +1,7 @@
 import pytest
 
 from app.core.security import hash_password
+import app.services.auth as auth_module
 from app.services.auth import (
     AuthService,
     InvalidCredentialsError,
@@ -171,6 +172,28 @@ def test_wrong_password_is_rejected_and_recorded(setup_auth):
     assert sum(repository.attempts.values()) == 1
 
 
+
+def test_unknown_account_dummy_hash_match_is_still_recorded_as_failure(
+    setup_auth, monkeypatch
+):
+    service, repository = setup_auth
+    password = "Dummy-Hash-Match-Test-2026!"
+
+    monkeypatch.setattr(
+        auth_module,
+        "DUMMY_PASSWORD_HASH",
+        hash_password(password),
+    )
+
+    with pytest.raises(InvalidCredentialsError):
+        service.login(
+            identifier="unknown_user",
+            password=password,
+        )
+
+    assert sum(repository.attempts.values()) == 1
+
+
 def test_unknown_account_is_rejected(setup_auth):
     service, repository = setup_auth
 
@@ -205,6 +228,46 @@ def test_locked_account_is_rejected(setup_auth):
             identifier="yahya_01",
             password="StrongPassword123!",
         )
+
+
+
+def test_login_rechecks_lockout_before_password_verification(
+    setup_auth, monkeypatch
+):
+    service, repository = setup_auth
+
+    service.register(
+        username="yahya_01",
+        display_name="Yahya",
+        preferred_lang="English",
+        password="StrongPassword123!",
+    )
+
+    original_check = repository.is_login_locked
+    check_count = 0
+
+    def lock_on_second_check(attempt_key):
+        nonlocal check_count
+        check_count += 1
+
+        if check_count == 2:
+            repository.attempts[attempt_key] = 5
+
+        return original_check(attempt_key)
+
+    monkeypatch.setattr(
+        repository,
+        "is_login_locked",
+        lock_on_second_check,
+    )
+
+    with pytest.raises(LoginLockedError):
+        service.login(
+            identifier="yahya_01",
+            password="StrongPassword123!",
+        )
+
+    assert check_count == 2
 
 
 def test_successful_login_resets_failed_attempts(setup_auth):
