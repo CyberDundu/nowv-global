@@ -7,5 +7,29 @@ v_raw.*
 __pycache__/
 .DS_Store
 Ai-project/chat_app.py.backup*
+
+# Local development environments
+.venv/
+venv/
+env/
+
+# Python cache
+*.py[cod]
+
+# Local editor settings
+.vscode/
+.idea/
+
+# Local backups and historical snapshots
+*.bak
+*.backup
+*.before_*
+*_backup_*
+*.batch2-backup
+*.voice-backup
+*_before_*
+*.before-*
+
+# Local Supabase development environment
 /nowv-supabase-lab/
 **/.env.local
