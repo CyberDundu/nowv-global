@@ -419,3 +419,34 @@ def test_reservation_release_failure_returns_admission_unavailable(
             identifier="unknown_user",
             password="SomePassword123!",
         )
+
+
+def test_failed_completion_does_not_release_uncertain_reservation(
+    setup_auth, monkeypatch
+):
+    service, repository = setup_auth
+
+    def fail_completion(reservation_id, *, succeeded):
+        raise RuntimeError("Simulated completion database failure.")
+
+    def simulate_failed_password(*args, **kwargs):
+        kwargs["before_verify"]()
+        kwargs["on_failure"]()
+        return False
+
+    monkeypatch.setattr(
+        repository, "complete_login_attempt", fail_completion
+    )
+    monkeypatch.setattr(
+        auth_module, "verify_password", simulate_failed_password
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Simulated completion database failure."
+    ):
+        service.login(
+            identifier="unknown_user",
+            password="SomePassword123!",
+        )
+
+    assert len(repository.reservations) == 1

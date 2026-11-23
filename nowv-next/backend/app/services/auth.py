@@ -195,9 +195,11 @@ class AuthService:
             raise LoginAdmissionUnavailableError
 
         completed = False
+        completion_attempted = False
 
         def complete_attempt(*, succeeded: bool) -> None:
-            nonlocal completed
+            nonlocal completed, completion_attempted
+            completion_attempted = True
 
             result = self.repository.complete_login_attempt(
                 reservation_id,
@@ -261,7 +263,7 @@ class AuthService:
                 profile=self.public_user(user),
             )
         finally:
-            if not completed:
+            if not completed and not completion_attempted:
                 try:
                     self.repository.release_login_attempt(reservation_id)
                 except Exception as exc:
