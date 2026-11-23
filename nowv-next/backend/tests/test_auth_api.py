@@ -21,6 +21,9 @@ from app.services.rate_limits import RateLimitDecision
 class FakeRepository:
     def __init__(self):
         self.users = {}
+        self.reservations = set()
+        self.admission_response = None
+        self.completion_response = None
 
     def username_exists(self, username):
         return any(
@@ -57,6 +60,42 @@ class FakeRepository:
 
     def reset_login_attempts(self, key):
         pass
+
+    def reserve_login_attempt(self, key):
+        if self.admission_response is not None:
+            return self.admission_response
+        reservation_id = f"api-reservation-{len(self.reservations) + 1}"
+        self.reservations.add(reservation_id)
+        return {
+            "admitted": True,
+            "is_locked": False,
+            "reservation_id": reservation_id,
+            "retry_after_seconds": 0,
+        }
+
+    def complete_login_attempt(self, reservation_id, *, succeeded):
+        if self.completion_response is not None:
+            return self.completion_response
+        if reservation_id not in self.reservations:
+            return {
+                "completed": False,
+                "is_locked": False,
+                "failed_attempts": 0,
+                "locked_until": None,
+            }
+        self.reservations.remove(reservation_id)
+        return {
+            "completed": True,
+            "is_locked": False,
+            "failed_attempts": 0,
+            "locked_until": None,
+        }
+
+    def release_login_attempt(self, reservation_id):
+        if reservation_id not in self.reservations:
+            return False
+        self.reservations.remove(reservation_id)
+        return True
 
 
 class FakeSessions:
@@ -308,6 +347,54 @@ def test_login_returns_503_when_password_capacity_is_exhausted(client, monkeypat
     finally:
         for _ in range(acquired):
             security._password_slots.release()
+
+def test_login_admission_limit_returns_429_and_retry_after(client):
+    test_client, repository, _, _ = client
+    repository.admission_response = {
+        "admitted": False,
+        "is_locked": False,
+        "reservation_id": None,
+        "retry_after_seconds": 7,
+    }
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "unknown_user",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "7"
+    assert response.json()["detail"] == (
+        "Login capacity is temporarily limited. Try again shortly."
+    )
+
+
+def test_login_reservation_completion_failure_returns_503(client):
+    test_client, repository, _, _ = client
+    repository.completion_response = {
+        "completed": False,
+        "is_locked": False,
+        "failed_attempts": 0,
+        "locked_until": None,
+    }
+
+    response = test_client.post(
+        "/api/v1/auth/login",
+        json={
+            "identifier": "unknown_user",
+            "password": "WrongPassword123!",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "1"
+    assert response.json()["detail"] == (
+        "Login is temporarily unavailable. Please try again."
+    )
+
 
 def test_login_rate_limit_returns_429_and_retry_after(client):
     test_client, _, _, rate_limiter = client

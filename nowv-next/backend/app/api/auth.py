@@ -20,6 +20,8 @@ from app.services.auth import (
     InvalidCredentialsError,
     InvalidRegistrationError,
     LoginLockedError,
+    LoginAdmissionLimitedError,
+    LoginAdmissionUnavailableError,
     UsernameUnavailableError,
 )
 from app.services.sessions import SessionService
@@ -118,6 +120,18 @@ def login(
         raise HTTPException(
             status_code=429,
             detail="Too many attempts. Try again in 15 minutes.",
+        ) from None
+    except LoginAdmissionLimitedError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Login capacity is temporarily limited. Try again shortly.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from None
+    except LoginAdmissionUnavailableError:
+        raise HTTPException(
+            status_code=503,
+            detail="Login is temporarily unavailable. Please try again.",
+            headers={"Retry-After": "1"},
         ) from None
     except InvalidCredentialsError:
         raise HTTPException(

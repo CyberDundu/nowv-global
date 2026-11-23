@@ -1384,3 +1384,106 @@ def test_concurrent_rate_limit_consumption_is_atomic_in_local_postgres():
                 "Could not clean up concurrent rate-limit test data: "
                 + cleanup.stderr
             )
+
+
+def test_login_reservation_release_preserves_failure_state():
+    assert settings.environment == "test"
+
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db_host = urlsplit(db_url).hostname
+    assert db_host in {"127.0.0.1", "localhost"}
+
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    attempt_key = secrets.token_hex(32)
+
+    sql = f"""
+    BEGIN;
+
+    DO $$
+    DECLARE
+        v_reservation_id UUID;
+        v_released BOOLEAN;
+        v_failed_attempts INTEGER;
+        v_reservation_count INTEGER;
+    BEGIN
+        SELECT r.reservation_id
+        INTO v_reservation_id
+        FROM public.nowv_reserve_login_attempt('{attempt_key}') AS r
+        WHERE r.admitted IS TRUE;
+
+        IF v_reservation_id IS NULL THEN
+            RAISE EXCEPTION 'Reservation was not admitted.';
+        END IF;
+
+        UPDATE public.nowv_login_attempts
+        SET failed_attempts = 2
+        WHERE attempt_key = '{attempt_key}';
+
+        SELECT r.released
+        INTO v_released
+        FROM public.nowv_release_login_attempt(v_reservation_id) AS r;
+
+        IF v_released IS DISTINCT FROM TRUE THEN
+            RAISE EXCEPTION 'First release did not succeed.';
+        END IF;
+
+        SELECT failed_attempts
+        INTO v_failed_attempts
+        FROM public.nowv_login_attempts
+        WHERE attempt_key = '{attempt_key}';
+
+        IF v_failed_attempts IS DISTINCT FROM 2 THEN
+            RAISE EXCEPTION 'Failure count changed to %.',
+                v_failed_attempts;
+        END IF;
+
+        SELECT r.released
+        INTO v_released
+        FROM public.nowv_release_login_attempt(v_reservation_id) AS r;
+
+        IF v_released IS DISTINCT FROM FALSE THEN
+            RAISE EXCEPTION 'Repeated release did not return false.';
+        END IF;
+
+        SELECT COUNT(*)::INTEGER
+        INTO v_reservation_count
+        FROM public.nowv_login_reservations
+        WHERE attempt_key = '{attempt_key}';
+
+        IF v_reservation_count <> 0 THEN
+            RAISE EXCEPTION 'Reservation still exists.';
+        END IF;
+
+        RAISE NOTICE 'PASS: release succeeded.';
+        RAISE NOTICE 'PASS: failure count remained 2.';
+        RAISE NOTICE 'PASS: repeated release returned false.';
+        RAISE NOTICE 'PASS: no reservation remains.';
+    END;
+    $$;
+
+    ROLLBACK;
+    """
+
+    result = subprocess.run(
+        [
+            psql,
+            "-d", db_url,
+            "-X",
+            "-v", "ON_ERROR_STOP=1",
+        ],
+        input=sql,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, (
+        "Login reservation release integration test failed:\n"
+        + result.stdout
+        + result.stderr
+    )
+    assert "PASS: release succeeded." in result.stderr
+    assert "PASS: failure count remained 2." in result.stderr
+    assert "PASS: repeated release returned false." in result.stderr
+    assert "PASS: no reservation remains." in result.stderr

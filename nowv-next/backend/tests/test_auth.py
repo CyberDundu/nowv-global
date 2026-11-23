@@ -7,6 +7,7 @@ from app.services.auth import (
     InvalidCredentialsError,
     InvalidRegistrationError,
     LoginLockedError,
+    LoginAdmissionUnavailableError,
     UsernameUnavailableError,
 )
 
@@ -16,6 +17,8 @@ class FakeAuthRepository:
         self.users = {}
         self.attempts = {}
         self.password_updates = []
+        self.reservations = {}
+        self.next_reservation_id = 1
 
     def get_user_by_identifier(self, identifier):
         for user in self.users.values():
@@ -58,6 +61,54 @@ class FakeAuthRepository:
 
     def reset_login_attempts(self, key):
         self.attempts[key] = 0
+
+    def reserve_login_attempt(self, key):
+        active = sum(
+            1 for attempt_key in self.reservations.values()
+            if attempt_key == key
+        )
+        if self.attempts.get(key, 0) + active >= 5:
+            return {
+                "admitted": False,
+                "is_locked": False,
+                "reservation_id": None,
+                "retry_after_seconds": 1,
+            }
+
+        reservation_id = f"reservation-{self.next_reservation_id}"
+        self.next_reservation_id += 1
+        self.reservations[reservation_id] = key
+        return {
+            "admitted": True,
+            "is_locked": False,
+            "reservation_id": reservation_id,
+            "retry_after_seconds": 0,
+        }
+
+    def complete_login_attempt(self, reservation_id, *, succeeded):
+        key = self.reservations.pop(reservation_id, None)
+        if key is None:
+            return {
+                "completed": False,
+                "is_locked": False,
+                "failed_attempts": 0,
+                "locked_until": None,
+            }
+
+        if succeeded:
+            self.attempts[key] = 0
+        else:
+            self.attempts[key] = self.attempts.get(key, 0) + 1
+
+        return {
+            "completed": True,
+            "is_locked": self.attempts[key] >= 5,
+            "failed_attempts": self.attempts[key],
+            "locked_until": None,
+        }
+
+    def release_login_attempt(self, reservation_id):
+        return self.reservations.pop(reservation_id, None) is not None
 
 
 @pytest.fixture
@@ -347,3 +398,24 @@ def test_password_hash_is_never_returned(setup_auth):
         "display_name",
         "preferred_lang",
     }
+
+
+def test_reservation_release_failure_returns_admission_unavailable(
+    setup_auth, monkeypatch
+):
+    service, repository = setup_auth
+
+    def fail_verification(*args, **kwargs):
+        raise RuntimeError("Simulated password verification failure.")
+
+    def fail_release(reservation_id):
+        raise RuntimeError("Simulated reservation release failure.")
+
+    monkeypatch.setattr(auth_module, "verify_password", fail_verification)
+    monkeypatch.setattr(repository, "release_login_attempt", fail_release)
+
+    with pytest.raises(LoginAdmissionUnavailableError):
+        service.login(
+            identifier="unknown_user",
+            password="SomePassword123!",
+        )

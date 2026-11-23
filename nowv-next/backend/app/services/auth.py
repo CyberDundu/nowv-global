@@ -31,6 +31,16 @@ class LoginLockedError(AuthError):
     pass
 
 
+class LoginAdmissionLimitedError(AuthError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        self.retry_after_seconds = max(1, retry_after_seconds)
+        super().__init__("Login capacity is temporarily limited.")
+
+
+class LoginAdmissionUnavailableError(AuthError):
+    pass
+
+
 class InvalidRegistrationError(AuthError):
     pass
 
@@ -49,6 +59,11 @@ class AuthRepository(Protocol):
     def is_login_locked(self, attempt_key: str) -> bool: ...
     def record_failed_login(self, attempt_key: str) -> None: ...
     def reset_login_attempts(self, attempt_key: str) -> None: ...
+    def reserve_login_attempt(self, attempt_key: str) -> dict: ...
+    def complete_login_attempt(
+        self, reservation_id: str, *, succeeded: bool
+    ) -> dict: ...
+    def release_login_attempt(self, reservation_id: str) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -157,58 +172,100 @@ class AuthService:
         user = self.repository.get_user_by_identifier(normalized)
         attempt_key = self._attempt_key(normalized, user)
 
-        # Fast rejection before waiting for password-processing capacity.
+        # Fast rejection before reserving capacity.
         if self.repository.is_login_locked(attempt_key):
             raise LoginLockedError
 
-        stored_hash = (
-            user.get("password_hash")
-            if user is not None
-            else None
-        )
+        admission = self.repository.reserve_login_attempt(attempt_key)
+        if not isinstance(admission, dict):
+            raise LoginAdmissionUnavailableError
 
-        # Always perform Argon2 verification, including unknown accounts.
-        hash_to_check = stored_hash or DUMMY_PASSWORD_HASH
+        if admission.get("is_locked") is True:
+            raise LoginLockedError
 
-        def recheck_lockout() -> None:
-            if self.repository.is_login_locked(attempt_key):
-                raise LoginLockedError
-
-        def record_failure() -> None:
-            self.repository.record_failed_login(attempt_key)
-
-        def reset_attempts() -> None:
-            self.repository.reset_login_attempts(attempt_key)
-
-        valid = verify_password(
-            password,
-            hash_to_check,
-            before_verify=recheck_lockout,
-            on_failure=record_failure,
-            on_success=(
-                reset_attempts
-                if user is not None and stored_hash
-                else record_failure
-            ),
-        )
-
-        if user is None or not stored_hash:
-            raise InvalidCredentialsError
-
-        if not valid:
-            raise InvalidCredentialsError
-
-        if password_hash_needs_upgrade(stored_hash):
-            self.repository.update_password_hash(
-                user_id=user["nowv_id"],
-                old_hash=stored_hash,
-                new_hash=hash_password(password),
+        if admission.get("admitted") is not True:
+            raise LoginAdmissionLimitedError(
+                admission.get("retry_after_seconds", 1)
+                if type(admission.get("retry_after_seconds", 1)) is int
+                else 1
             )
 
-        return AuthResult(
-            user_id=user["nowv_id"],
-            profile=self.public_user(user),
-        )
+        reservation_id = admission.get("reservation_id")
+        if not isinstance(reservation_id, str) or not reservation_id:
+            raise LoginAdmissionUnavailableError
+
+        completed = False
+
+        def complete_attempt(*, succeeded: bool) -> None:
+            nonlocal completed
+
+            result = self.repository.complete_login_attempt(
+                reservation_id,
+                succeeded=succeeded,
+            )
+            if not isinstance(result, dict):
+                raise LoginAdmissionUnavailableError
+
+            if result.get("completed") is not True:
+                if result.get("is_locked") is True:
+                    raise LoginLockedError
+                raise LoginAdmissionUnavailableError
+
+            completed = True
+
+        try:
+            stored_hash = (
+                user.get("password_hash")
+                if user is not None
+                else None
+            )
+
+            # Always perform Argon2 verification, including unknown accounts.
+            hash_to_check = stored_hash or DUMMY_PASSWORD_HASH
+
+            def recheck_lockout() -> None:
+                if self.repository.is_login_locked(attempt_key):
+                    raise LoginLockedError
+
+            def record_failure() -> None:
+                complete_attempt(succeeded=False)
+
+            def complete_success() -> None:
+                complete_attempt(
+                    succeeded=user is not None and bool(stored_hash)
+                )
+
+            valid = verify_password(
+                password,
+                hash_to_check,
+                before_verify=recheck_lockout,
+                on_failure=record_failure,
+                on_success=complete_success,
+            )
+
+            if user is None or not stored_hash:
+                raise InvalidCredentialsError
+
+            if not valid:
+                raise InvalidCredentialsError
+
+            if password_hash_needs_upgrade(stored_hash):
+                self.repository.update_password_hash(
+                    user_id=user["nowv_id"],
+                    old_hash=stored_hash,
+                    new_hash=hash_password(password),
+                )
+
+            return AuthResult(
+                user_id=user["nowv_id"],
+                profile=self.public_user(user),
+            )
+        finally:
+            if not completed:
+                try:
+                    self.repository.release_login_attempt(reservation_id)
+                except Exception as exc:
+                    raise LoginAdmissionUnavailableError from exc
 
     def claim_username(self, *, user_id: str, username: str) -> dict:
         username = username.strip().lower() if isinstance(username, str) else ""

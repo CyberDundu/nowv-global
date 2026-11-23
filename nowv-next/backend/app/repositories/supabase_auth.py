@@ -177,6 +177,125 @@ class SupabaseAuthRepository:
             ).execute()
         )
 
+    def reserve_login_attempt(self, attempt_key: str) -> dict:
+        data = self._data(
+            self.client.rpc(
+                "nowv_reserve_login_attempt",
+                {
+                    "p_attempt_key": attempt_key,
+                    "p_max_failures": 5,
+                    "p_reservation_seconds": 120,
+                },
+            ).execute()
+        )
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(data[0], dict)
+        ):
+            raise RuntimeError("Invalid login reservation response.")
+
+        result = data[0]
+        admitted = result.get("admitted")
+        is_locked = result.get("is_locked")
+        reservation_id = result.get("reservation_id")
+        retry_after = result.get("retry_after_seconds")
+
+        if (
+            not isinstance(admitted, bool)
+            or not isinstance(is_locked, bool)
+            or type(retry_after) is not int
+            or retry_after < 0
+            or (
+                reservation_id is not None
+                and not isinstance(reservation_id, str)
+            )
+            or (admitted and not reservation_id)
+            or (not admitted and reservation_id is not None)
+        ):
+            raise RuntimeError("Invalid login reservation response.")
+
+        return {
+            "admitted": admitted,
+            "is_locked": is_locked,
+            "reservation_id": reservation_id,
+            "retry_after_seconds": retry_after,
+        }
+
+    def complete_login_attempt(
+        self,
+        reservation_id: str,
+        *,
+        succeeded: bool,
+    ) -> dict:
+        data = self._data(
+            self.client.rpc(
+                "nowv_complete_login_attempt",
+                {
+                    "p_reservation_id": reservation_id,
+                    "p_succeeded": succeeded,
+                    "p_max_failures": 5,
+                    "p_lockout_seconds": 900,
+                },
+            ).execute()
+        )
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(data[0], dict)
+        ):
+            raise RuntimeError("Invalid login completion response.")
+
+        result = data[0]
+        completed = result.get("completed")
+        is_locked = result.get("is_locked")
+        failed_attempts = result.get("failed_attempts")
+        locked_until = result.get("locked_until")
+
+        if (
+            not isinstance(completed, bool)
+            or not isinstance(is_locked, bool)
+            or (
+                failed_attempts is None
+                and completed
+            )
+            or (
+                failed_attempts is not None
+                and (
+                    type(failed_attempts) is not int
+                    or failed_attempts < 0
+                )
+            )
+            or (
+                locked_until is not None
+                and not isinstance(locked_until, str)
+            )
+        ):
+            raise RuntimeError("Invalid login completion response.")
+
+        return {
+            "completed": completed,
+            "is_locked": is_locked,
+            "failed_attempts": failed_attempts,
+            "locked_until": locked_until,
+        }
+
+    def release_login_attempt(self, reservation_id: str) -> bool:
+        data = self._data(
+            self.client.rpc(
+                "nowv_release_login_attempt",
+                {"p_reservation_id": reservation_id},
+            ).execute()
+        )
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(data[0], dict)
+            or not isinstance(data[0].get("released"), bool)
+        ):
+            raise RuntimeError("Invalid login release response.")
+        return data[0]["released"]
+
     def consume_rate_limit(
         self,
         *,
