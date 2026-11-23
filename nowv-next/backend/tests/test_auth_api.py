@@ -11,6 +11,7 @@ from app.api.dependencies import (
     require_trusted_origin,
 )
 from app.core.config import settings
+import app.core.security as security
 from app.main import app
 from app.services.auth import AuthService
 from app.services.sessions import CreatedSession, SessionRecord
@@ -279,6 +280,34 @@ def test_login_rate_limit_ignores_untrusted_forwarded_ip_headers(client):
         "scope": "auth_login",
         "client_host": "192.0.2.55",
     }]
+
+
+def test_login_returns_503_when_password_capacity_is_exhausted(client, monkeypatch):
+    monkeypatch.setattr(security, "PASSWORD_SLOT_WAIT_SECONDS", 0)
+    test_client, _, _, _ = client
+    acquired = 0
+
+    try:
+        for _ in range(security.PASSWORD_HASH_CONCURRENCY):
+            assert security._password_slots.acquire(blocking=False)
+            acquired += 1
+
+        response = test_client.post(
+            "/api/v1/auth/login",
+            json={
+                "identifier": "unknown_user",
+                "password": "WrongPassword123!",
+            },
+        )
+
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+        assert response.json() == {
+            "detail": "Authentication is temporarily busy. Try again shortly."
+        }
+    finally:
+        for _ in range(acquired):
+            security._password_slots.release()
 
 def test_login_rate_limit_returns_429_and_retry_after(client):
     test_client, _, _, rate_limiter = client

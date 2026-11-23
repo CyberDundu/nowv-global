@@ -2,6 +2,9 @@ import hashlib
 import hmac
 import secrets
 
+from contextlib import contextmanager
+from threading import BoundedSemaphore
+
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import (
     InvalidHashError,
@@ -21,11 +24,56 @@ password_hasher = PasswordHasher(
 )
 
 
+class PasswordCapacityExceeded(RuntimeError):
+    """Raised when password-processing capacity cannot be obtained."""
+
+
+PASSWORD_HASH_CONCURRENCY = 2
+PASSWORD_MAX_WAITERS = 8
+PASSWORD_SLOT_WAIT_SECONDS = 5.0
+
+_password_slots = BoundedSemaphore(PASSWORD_HASH_CONCURRENCY)
+_password_waiters = BoundedSemaphore(PASSWORD_MAX_WAITERS)
+
+
+@contextmanager
+def _password_work_slot():
+    acquired = _password_slots.acquire(blocking=False)
+
+    if not acquired:
+        waiting = _password_waiters.acquire(blocking=False)
+
+        if not waiting:
+            acquired = _password_slots.acquire(blocking=False)
+            if not acquired:
+                raise PasswordCapacityExceeded(
+                    "Password processing capacity is temporarily exhausted."
+                )
+        else:
+            try:
+                acquired = _password_slots.acquire(
+                    timeout=PASSWORD_SLOT_WAIT_SECONDS
+                )
+            finally:
+                _password_waiters.release()
+
+            if not acquired:
+                raise PasswordCapacityExceeded(
+                    "Password processing capacity is temporarily exhausted."
+                )
+
+    try:
+        yield
+    finally:
+        _password_slots.release()
+
+
 def hash_password(password: str) -> str:
     if not isinstance(password, str) or not password:
         raise ValueError("Password must not be empty.")
 
-    return password_hasher.hash(password)
+    with _password_work_slot():
+        return password_hasher.hash(password)
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
@@ -36,7 +84,8 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
     try:
-        return password_hasher.verify(stored_hash, password)
+        with _password_work_slot():
+            return password_hasher.verify(stored_hash, password)
     except (VerifyMismatchError, VerificationError, InvalidHashError):
         return False
 

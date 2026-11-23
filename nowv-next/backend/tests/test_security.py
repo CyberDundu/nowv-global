@@ -1,5 +1,7 @@
 import pytest
 
+import app.core.security as security
+
 from app.core.security import (
     hash_password,
     verify_password,
@@ -52,6 +54,38 @@ def test_new_hash_does_not_need_upgrade():
 def test_hash_password_rejects_empty_input():
     with pytest.raises(ValueError):
         hash_password("")
+
+
+
+@pytest.mark.parametrize("operation", ["hash", "verify"])
+def test_password_operations_reject_when_capacity_is_exhausted(operation):
+    stored_hash = security.hash_password("Capacity-Test-Password-123!")
+    acquired_active = 0
+    acquired_waiters = 0
+
+    try:
+        for _ in range(security.PASSWORD_HASH_CONCURRENCY):
+            assert security._password_slots.acquire(blocking=False)
+            acquired_active += 1
+
+        for _ in range(security.PASSWORD_MAX_WAITERS):
+            assert security._password_waiters.acquire(blocking=False)
+            acquired_waiters += 1
+
+        with pytest.raises(security.PasswordCapacityExceeded):
+            if operation == "hash":
+                security.hash_password("Another-Capacity-Test-123!")
+            else:
+                security.verify_password(
+                    "Capacity-Test-Password-123!",
+                    stored_hash,
+                )
+    finally:
+        for _ in range(acquired_waiters):
+            security._password_waiters.release()
+
+        for _ in range(acquired_active):
+            security._password_slots.release()
 
 
 def test_session_token_generation():

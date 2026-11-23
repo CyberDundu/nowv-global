@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.auth import router as auth_router
 from app.core.config import settings
 from app.core.middleware import RequestSizeLimitMiddleware
+from app.core.security import PasswordCapacityExceeded
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,26 @@ async def handle_unexpected_exception(request: Request, exc: Exception):
         status_code=500,
         content={"detail": "Internal server error."},
     )
+
+
+@app.exception_handler(PasswordCapacityExceeded)
+async def handle_password_capacity_exceeded(
+    request: Request,
+    exc: PasswordCapacityExceeded,
+):
+    logger.warning(
+        "Password-processing capacity exhausted: %s %s",
+        request.method,
+        request.url.path,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": "Authentication is temporarily busy. Try again shortly."
+        },
+        headers={"Retry-After": "1"},
+    )
+
 
 app.add_middleware(
     RequestSizeLimitMiddleware,
