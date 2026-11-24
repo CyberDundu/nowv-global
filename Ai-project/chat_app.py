@@ -2305,22 +2305,41 @@ if not query_room:
                                                     f"Translation ({dm_message.get('target_lang', 'translated')}):"
                                                 )
                                                 st.write(translated)
-                                                if not is_mine:
-                                                    t_col1, t_col2 = st.columns([1, 1.3])
-                                                    with t_col1:
-                                                        if st.button(
-                                                            "🔊 Listen",
-                                                            key=f"dm_tts_{thread_id}_{message_id}",
-                                                        ):
+
+                                            speech_text = translated or original
+                                            speech_language = (
+                                                dm_message.get("target_lang")
+                                                or dm_message.get("source_lang")
+                                                or "English"
+                                            )
+                                            speech_state_key = f"dm_tts_audio_{thread_id}_{message_id}"
+
+                                            if speech_text:
+                                                t_col1, t_col2 = st.columns([1, 1.3])
+                                                with t_col1:
+                                                    if st.button(
+                                                        "🔊 Listen",
+                                                        key=f"dm_tts_{thread_id}_{message_id}",
+                                                    ):
+                                                        with st.spinner("Preparing speech..."):
                                                             tts_bytes = generate_speech_bytes(
-                                                                translated,
-                                                                dm_message.get("target_lang", "English"),
+                                                                speech_text,
+                                                                speech_language,
                                                             )
-                                                            if tts_bytes:
-                                                                st.audio(
-                                                                    tts_bytes,
-                                                                    format="audio/mpeg",
-                                                                )
+                                                        if tts_bytes:
+                                                            st.session_state[speech_state_key] = tts_bytes
+                                                        else:
+                                                            st.warning(
+                                                                "Speech is unavailable for this language right now."
+                                                            )
+
+                                                if st.session_state.get(speech_state_key):
+                                                    st.audio(
+                                                        st.session_state[speech_state_key],
+                                                        format="audio/mpeg",
+                                                    )
+
+                                                if not is_mine and translated and translated != original:
                                                     with t_col2:
                                                         if st.button(
                                                             "🔍 Verify Meaning",
