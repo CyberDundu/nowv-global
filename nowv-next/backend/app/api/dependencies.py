@@ -211,3 +211,25 @@ def require_verify_email_rate_limit(
     service=Depends(get_rate_limit_service),
 ) -> None:
     _enforce_rate_limit(request, service, "auth_verify_email")
+
+
+def get_calls_service():
+    try:
+        from app.repositories.supabase_calls import SupabaseCallsRepository
+        from app.repositories.supabase_messaging import (
+            SupabaseMessagingRepository,
+        )
+        from app.services.calls import CallsService
+        from app.services.gemini_service import GeminiTranslationService
+
+        client = get_supabase_client()
+        return CallsService(
+            SupabaseCallsRepository(client),
+            profile_repository=SupabaseMessagingRepository(client),
+            translation_service=GeminiTranslationService(settings),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Call service is not configured.",
+        ) from exc

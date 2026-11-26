@@ -59,3 +59,17 @@ class SendMessageRequest(BaseModel):
     source_language: str | None = Field(
         default=None, min_length=1, max_length=50
     )
+
+
+class CreateAudioCallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    conversation_id: str = Field(min_length=36, max_length=36)
+    callee_id: str = Field(min_length=6, max_length=40)
+
+
+class SendCallSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    signal_type: str = Field(min_length=1, max_length=20)
+    payload: dict

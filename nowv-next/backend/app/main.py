@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
 from app.api.messaging import router as messaging_router
+from app.api.calls import router as calls_router
 from app.core.config import settings
 from app.core.middleware import RequestSizeLimitMiddleware
 from app.core.security import PasswordCapacityExceeded
@@ -57,6 +58,13 @@ app.add_middleware(
     route_limits=(
         (
             "POST",
+            r"/api/v1/calls/"
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/interpret",
+            1024 * 1024 + 64 * 1024,
+        ),
+        (
+            "POST",
             r"/api/v1/messaging/conversations/"
             r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
             r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/voice",
@@ -103,3 +111,5 @@ def health_check() -> dict[str, str]:
 
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
 app.include_router(messaging_router, prefix=settings.api_v1_prefix)
+
+app.include_router(calls_router, prefix=settings.api_v1_prefix)

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import LiveAudioCalls from './LiveAudioCalls'
 
 type CurrentUser = {
   username: string | null
@@ -1574,6 +1575,10 @@ function MessagingWorkspace({
                   {selectedConversation.other_user.is_online ? 'Online' : 'Offline'}
                 </p>
               </div>
+              <div
+                id="nowv-live-call-button-slot"
+                className="flex shrink-0 items-center"
+              />
               <button
                 type="button"
                 onClick={() => {
@@ -2013,6 +2018,10 @@ function MessagingWorkspace({
           </div>
         )}
       </section>
+      <LiveAudioCalls
+        selectedConversation={view === 'chats' ? selectedConversation : null}
+        conversations={conversations}
+      />
     </main>
   )
 }

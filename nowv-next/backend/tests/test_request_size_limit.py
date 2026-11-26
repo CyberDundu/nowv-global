@@ -31,3 +31,13 @@ def test_oversized_chunked_request_is_rejected():
     chunks = iter([b"x" * 40_000, b"y" * 30_000])
     response = TestClient(app).post("/health", content=chunks)
     assert response.status_code == 413
+
+
+
+def test_interpret_audio_route_has_a_separate_body_limit():
+    call_id = "5ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+    response = TestClient(app).post(
+        f"/api/v1/calls/{call_id}/interpret",
+        content=b"x" * (64 * 1024 + 1),
+    )
+    assert response.status_code != 413
