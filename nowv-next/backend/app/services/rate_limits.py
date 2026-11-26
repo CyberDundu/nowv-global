@@ -30,6 +30,9 @@ class RateLimitService:
     LIMITS = {
         "auth_login": (30, 60),
         "auth_register": (10, 3600),
+        "auth_resend_verification": (5, 3600),
+        "auth_resend_email": (3, 3600),
+        "auth_verify_email": (20, 3600),
     }
 
     def __init__(self, repository: RateLimitRepository, secret: str) -> None:
@@ -53,6 +56,41 @@ class RateLimitService:
             identity.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
+
+    def check_subject(
+        self,
+        *,
+        scope: str,
+        subject: str,
+    ) -> RateLimitDecision:
+        """Rate-limit a normalized account subject without storing it."""
+        if scope not in self.LIMITS:
+            raise ValueError("Unknown rate-limit scope.")
+
+        value = subject.strip().lower()
+        if not value:
+            raise ValueError("Rate-limit subject is unavailable.")
+
+        subject_hash = hmac.new(
+            self.secret,
+            (scope + ":" + value).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        max_requests, window_seconds = self.LIMITS[scope]
+        result = self.repository.consume_rate_limit(
+            scope=scope,
+            subject_hash=subject_hash,
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+        )
+
+        return RateLimitDecision(
+            allowed=result["allowed"],
+            remaining=result["remaining"],
+            retry_after_seconds=result["retry_after_seconds"],
+            reset_at=result.get("reset_at"),
+        )
 
     def check(self, *, scope: str, client_host: str) -> RateLimitDecision:
         if scope not in self.LIMITS:

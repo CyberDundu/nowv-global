@@ -24,6 +24,7 @@ def make_repository():
 def registration_data():
     return {
         "username": "yahya_01",
+        "email": "yahya_01@example.com",
         "display_name": "Yahya",
         "preferred_lang": "English",
         "password_hash": "test-only-hash",
@@ -51,6 +52,7 @@ def test_registration_retries_when_generated_nowv_id_collides():
         SimpleNamespace(data=[expected_user]),
     ]
     repository.username_exists = MagicMock(return_value=False)
+    repository.email_exists = MagicMock(return_value=False)
 
     result = repository.create_user(**registration_data())
 

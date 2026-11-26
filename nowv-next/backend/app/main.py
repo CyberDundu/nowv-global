@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.messaging import router as messaging_router
 from app.core.config import settings
 from app.core.middleware import RequestSizeLimitMiddleware
 from app.core.security import PasswordCapacityExceeded
@@ -53,6 +54,22 @@ async def handle_password_capacity_exceeded(
 app.add_middleware(
     RequestSizeLimitMiddleware,
     max_body_size=64 * 1024,
+    route_limits=(
+        (
+            "POST",
+            r"/api/v1/messaging/conversations/"
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/voice",
+            11 * 1024 * 1024,
+        ),
+        (
+            "POST",
+            r"/api/v1/messaging/conversations/"
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attachments",
+            51 * 1024 * 1024,
+        ),
+    ),
 )
 
 @app.middleware("http")
@@ -62,7 +79,7 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = (
-        "camera=(), microphone=(), geolocation=()"
+        "camera=(), microphone=(self), geolocation=()"
     )
     return response
 
@@ -85,3 +102,4 @@ def health_check() -> dict[str, str]:
 
 
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
+app.include_router(messaging_router, prefix=settings.api_v1_prefix)

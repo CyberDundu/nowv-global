@@ -13,5 +13,5 @@ def test_security_headers_are_present():
         "strict-origin-when-cross-origin"
     )
     assert response.headers["permissions-policy"] == (
-        "camera=(), microphone=(), geolocation=()"
+        "camera=(), microphone=(self), geolocation=()"
     )

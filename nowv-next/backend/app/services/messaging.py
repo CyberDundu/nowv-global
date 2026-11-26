@@ -1,0 +1,1075 @@
+from __future__ import annotations
+
+import logging
+import re
+
+from datetime import datetime
+from typing import Protocol
+from uuid import UUID
+
+from app.services.attachment_storage import (
+    AttachmentStorageError,
+    PrivateAttachmentStorage,
+    validate_attachment,
+)
+from app.services.gemini_service import LANGUAGES, MAX_VIDEO_TRANSLATION_BYTES
+
+from app.services.voice_storage import (
+    PrivateVoiceStorage,
+    VoiceStorageError,
+    VOICE_MIME_EXTENSIONS,
+)
+
+
+USERNAME_PREFIX_PATTERN = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
+NOWV_ID_PATTERN = re.compile(r"^NOWV-[A-Z0-9-]{1,35}$")
+
+MESSAGE_MIN_LENGTH = 1
+MESSAGE_MAX_LENGTH = 4000
+DEFAULT_PAGE_SIZE = 50
+MAX_PAGE_SIZE = 100
+MAX_MESSAGE_OFFSET = 10000
+
+logger = logging.getLogger(__name__)
+
+
+class MessagingError(Exception):
+    """Base class for expected messaging errors."""
+
+
+class InvalidMessagingInputError(MessagingError):
+    pass
+
+
+class RecipientNotFoundError(MessagingError):
+    pass
+
+
+class ConversationNotFoundError(MessagingError):
+    """Used for both missing conversations and non-member access."""
+
+
+class MessagingRepository(Protocol):
+    def search_users(
+        self, *, current_user_id: str, username_prefix: str, limit: int = 20
+    ) -> list[dict]: ...
+
+    def get_user_profile(self, user_id: str) -> dict | None: ...
+    def get_conversation(self, conversation_id: str) -> dict | None: ...
+    def get_conversation(self, conversation_id: str) -> dict | None: ...
+
+    def create_or_get_direct_conversation(
+        self, *, user_id: str, other_user_id: str
+    ) -> dict: ...
+
+    def is_conversation_member(
+        self, *, conversation_id: str, user_id: str
+    ) -> bool: ...
+
+    def list_conversations(
+        self, *, user_id: str, limit: int = 50
+    ) -> list[dict]: ...
+
+    def get_text_message(
+        self, *, conversation_id: str, message_id: str
+    ) -> dict | None: ...
+    def create_message(
+        self, *, conversation_id: str, sender_id: str, body: str
+    ) -> dict: ...
+    def get_text_message(
+        self, *, conversation_id: str, message_id: str
+    ) -> dict | None: ...
+    def update_text_message_translated_audio(
+        self, *, conversation_id: str, message_id: str,
+        storage_path: str, mime_type: str = "audio/wav"
+    ) -> dict: ...
+    def update_message_translation(
+        self, *, conversation_id: str, message_id: str,
+        translated_text: str, source_language: str, target_language: str
+    ) -> dict: ...
+    def update_voice_message_translation(
+        self, *, conversation_id: str, message_id: str,
+        transcription: str, transcription_language: str,
+        translated_text: str, source_language: str, target_language: str
+    ) -> dict: ...
+    def update_message_translation(
+        self, *, conversation_id: str, message_id: str,
+        translated_text: str, source_language: str, target_language: str
+    ) -> dict: ...
+
+    def create_attachment_message(
+        self, *, conversation_id: str, sender_id: str, storage_path: str,
+        mime_type: str, filename: str, size_bytes: int, kind: str,
+        caption: str | None = None,
+    ) -> dict: ...
+    def update_attachment_message_translation(
+        self, *, conversation_id: str, message_id: str,
+        translated_text: str, source_language: str, target_language: str,
+        transcription: str | None = None,
+        transcription_language: str | None = None,
+    ) -> dict: ...
+    def get_attachment_message(
+        self, *, conversation_id: str, message_id: str
+    ) -> dict | None: ...
+
+    def list_messages(
+        self, *, conversation_id: str, offset: int = 0, limit: int = 50
+    ) -> list[dict]: ...
+    def list_incoming_messages(
+        self,
+        *,
+        user_id: str,
+        after_created_at: datetime | None = None,
+        after_message_id: UUID | None = None,
+        limit: int = 100,
+    ) -> dict: ...
+
+    def mark_conversation_read(
+        self, *, conversation_id: str, user_id: str
+    ) -> bool: ...
+    def record_presence(self, *, user_id: str) -> None: ...
+
+
+class MessagingService:
+    """Authorization and business rules for private text messaging."""
+
+    def __init__(
+        self,
+        repository: MessagingRepository,
+        voice_storage: PrivateVoiceStorage | None = None,
+        translation_service=None,
+        attachment_storage: PrivateAttachmentStorage | None = None,
+    ) -> None:
+        self.repository = repository
+        self.voice_storage = voice_storage or PrivateVoiceStorage()
+        self.translation_service = translation_service
+        self.attachment_storage = attachment_storage or PrivateAttachmentStorage()
+
+    @staticmethod
+    def _public_profile(user: dict) -> dict:
+        """Return only fields intended to be visible to other users."""
+        user_id = user.get("nowv_id")
+        display_name = user.get("display_name")
+        preferred_lang = user.get("preferred_lang")
+        username = user.get("username")
+
+        if (
+            not isinstance(user_id, str)
+            or not isinstance(display_name, str)
+            or not isinstance(preferred_lang, str)
+            or (username is not None and not isinstance(username, str))
+        ):
+            raise RuntimeError("Supabase returned an invalid user profile.")
+
+        result = {
+            "nowv_id": user_id,
+            "username": username,
+            "display_name": display_name,
+            "preferred_lang": preferred_lang,
+        }
+        if "is_online" in user:
+            is_online = user["is_online"]
+            if type(is_online) is not bool:
+                raise RuntimeError(
+                    "Supabase returned an invalid presence status."
+                )
+            result["is_online"] = is_online
+        return result
+
+    @staticmethod
+    def _normalize_user_id(user_id: str) -> str:
+        if not isinstance(user_id, str):
+            raise InvalidMessagingInputError("Invalid recipient.")
+        normalized = user_id.strip().upper()
+        if not NOWV_ID_PATTERN.fullmatch(normalized):
+            raise InvalidMessagingInputError("Invalid recipient.")
+        return normalized
+
+    @staticmethod
+    def _normalize_conversation_id(conversation_id: str) -> str:
+        if not isinstance(conversation_id, str):
+            raise InvalidMessagingInputError("Invalid conversation.")
+        try:
+            return str(UUID(conversation_id))
+        except ValueError:
+            raise InvalidMessagingInputError(
+                "Invalid conversation."
+            ) from None
+
+    def search_users(
+        self,
+        *,
+        current_user_id: str,
+        query: str,
+        limit: int = 20,
+    ) -> list[dict]:
+        if not isinstance(query, str):
+            raise InvalidMessagingInputError("Enter a username to search.")
+
+        prefix = query.strip().removeprefix("@").lower()
+
+        if not USERNAME_PREFIX_PATTERN.fullmatch(prefix):
+            raise InvalidMessagingInputError(
+                "Enter at least two valid username characters."
+            )
+
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise InvalidMessagingInputError("Invalid search limit.")
+
+        users = self.repository.search_users(
+            current_user_id=current_user_id,
+            username_prefix=prefix,
+            limit=limit,
+        )
+        return [self._public_profile(user) for user in users]
+
+    def create_or_get_direct_conversation(
+        self,
+        *,
+        current_user_id: str,
+        other_user_id: str,
+    ) -> dict:
+        recipient_id = self._normalize_user_id(other_user_id)
+
+        if recipient_id == current_user_id:
+            raise InvalidMessagingInputError(
+                "You cannot start a conversation with yourself."
+            )
+
+        recipient = self.repository.get_user_profile(recipient_id)
+        if recipient is None:
+            raise RecipientNotFoundError
+
+        conversation = self.repository.create_or_get_direct_conversation(
+            user_id=current_user_id,
+            other_user_id=recipient_id,
+        )
+
+        return {
+            **conversation,
+            "other_user": self._public_profile(recipient),
+        }
+
+    def list_conversations(
+        self,
+        *,
+        current_user_id: str,
+        limit: int = 50,
+    ) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise InvalidMessagingInputError("Invalid conversation limit.")
+
+        conversations = self.repository.list_conversations(
+            user_id=current_user_id,
+            limit=limit,
+        )
+
+        results = []
+        for conversation in conversations:
+            other_user = conversation.get("other_user")
+            if not isinstance(other_user, dict):
+                raise RuntimeError("Invalid conversation profile.")
+            unread_count = conversation.get("unread_count")
+            if type(unread_count) is not int or unread_count < 0:
+                raise RuntimeError("Invalid conversation unread count.")
+            results.append({
+                **conversation,
+                "unread_count": unread_count,
+                "other_user": self._public_profile(other_user),
+            })
+        return results
+
+    def _translate_text_after_save(
+        self,
+        *,
+        message: dict,
+        conversation_id: str,
+        sender_id: str,
+        source_language: str | None,
+    ) -> dict:
+        """Translate a delivered message without blocking its delivery."""
+        if self.translation_service is None:
+            return message
+
+        try:
+            conversation = self.repository.get_conversation(conversation_id)
+            if not isinstance(conversation, dict):
+                return message
+
+            low = conversation.get("direct_user_low")
+            high = conversation.get("direct_user_high")
+            if sender_id == low:
+                recipient_id = high
+            elif sender_id == high:
+                recipient_id = low
+            else:
+                return message
+
+            sender = self.repository.get_user_profile(sender_id)
+            recipient = self.repository.get_user_profile(recipient_id)
+            if not isinstance(sender, dict) or not isinstance(recipient, dict):
+                return message
+
+            source = source_language or sender.get("preferred_lang")
+            target = recipient.get("preferred_lang")
+            if not isinstance(source, str) or not isinstance(target, str):
+                return message
+
+            translated = self.translation_service.translate_text(
+                message["body"], source, target
+            )
+            if not isinstance(translated, str) or not translated.strip():
+                return message
+
+            return self.repository.update_message_translation(
+                conversation_id=conversation_id,
+                message_id=message["message_id"],
+                translated_text=translated.strip(),
+                source_language=source,
+                target_language=target,
+            )
+        except Exception:
+            logger.exception("Message translation failed after delivery.")
+            return message
+
+    def send_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        body: str,
+        source_language: str | None = None,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+
+        if not isinstance(body, str):
+            raise InvalidMessagingInputError("Enter a message.")
+
+        normalized_body = body.strip()
+        if not (
+            MESSAGE_MIN_LENGTH
+            <= len(normalized_body)
+            <= MESSAGE_MAX_LENGTH
+        ):
+            raise InvalidMessagingInputError(
+                "Messages must contain 1–4000 characters."
+            )
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        # Persist the original before attempting translation.
+        message = self.repository.create_message(
+            conversation_id=normalized_conversation_id,
+            sender_id=current_user_id,
+            body=normalized_body,
+        )
+        return self._translate_text_after_save(
+            message=message,
+            conversation_id=normalized_conversation_id,
+            sender_id=current_user_id,
+            source_language=source_language,
+        )
+
+    def _translate_attachment_after_save(
+        self,
+        *,
+        message: dict,
+        conversation_id: str,
+        sender_id: str,
+        source_language: str | None,
+        mime_type: str,
+        kind: str,
+        caption: str | None,
+        content: bytes,
+    ) -> dict:
+        """Translate video speech and captions after the attachment is delivered."""
+        if self.translation_service is None:
+            return message
+
+        try:
+            conversation = self.repository.get_conversation(conversation_id)
+            if not isinstance(conversation, dict):
+                return message
+
+            low = conversation.get("direct_user_low")
+            high = conversation.get("direct_user_high")
+            if sender_id == low:
+                recipient_id = high
+            elif sender_id == high:
+                recipient_id = low
+            else:
+                return message
+
+            sender = self.repository.get_user_profile(sender_id)
+            recipient = self.repository.get_user_profile(recipient_id)
+            if not isinstance(sender, dict) or not isinstance(recipient, dict):
+                return message
+
+            source = source_language or sender.get("preferred_lang")
+            target = recipient.get("preferred_lang")
+            if (
+                not isinstance(source, str)
+                or not isinstance(target, str)
+                or source not in LANGUAGES
+                or target not in LANGUAGES
+            ):
+                return message
+
+            transcription = ""
+            translated_parts = []
+
+            # Video storage permits 50 MB, while automatic Gemini processing
+            # is deliberately limited to 20 MB.
+            if kind == "video" and len(content) <= MAX_VIDEO_TRANSLATION_BYTES:
+                transcribe_video = getattr(
+                    self.translation_service,
+                    "transcribe_and_translate_video",
+                    None,
+                )
+                if callable(transcribe_video):
+                    try:
+                        transcript, video_translation = transcribe_video(
+                            content, mime_type, source, target
+                        )
+                        if isinstance(transcript, str):
+                            transcription = transcript.strip()
+                        if (
+                            isinstance(video_translation, str)
+                            and video_translation.strip()
+                        ):
+                            translated_parts.append(video_translation.strip())
+                    except Exception:
+                        logger.exception(
+                            "Video transcription or translation failed."
+                        )
+
+            # Caption translation is independent of video transcription.
+            if caption:
+                try:
+                    translated_caption = self.translation_service.translate_text(
+                        caption, source, target
+                    )
+                    if (
+                        isinstance(translated_caption, str)
+                        and translated_caption.strip()
+                    ):
+                        translated_parts.append(translated_caption.strip())
+                except Exception:
+                    logger.exception("Attachment caption translation failed.")
+
+            translated_text = "\n\n".join(translated_parts)
+            if not transcription and not translated_text:
+                return message
+
+            update = {
+                "conversation_id": conversation_id,
+                "message_id": message["message_id"],
+                "translated_text": translated_text,
+                "source_language": source,
+                "target_language": target,
+            }
+            if transcription:
+                update["transcription"] = transcription
+                update["transcription_language"] = source
+
+            return self.repository.update_attachment_message_translation(**update)
+
+        except Exception:
+            logger.exception("Attachment translation failed after delivery.")
+            return message
+
+    def send_attachment_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        filename: str,
+        content: bytes,
+        caption: str | None = None,
+        source_language: str | None = None,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+
+        if caption is not None:
+            if not isinstance(caption, str) or len(caption) > 2000:
+                raise InvalidMessagingInputError(
+                    "Attachment captions must not exceed 2,000 characters."
+                )
+        normalized_caption = caption.strip() if caption and caption.strip() else None
+
+        if source_language is not None and (
+            not isinstance(source_language, str)
+            or source_language not in LANGUAGES
+        ):
+            raise InvalidMessagingInputError("Please select a supported language.")
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        try:
+            validate_attachment(filename, content)
+        except AttachmentStorageError as exc:
+            raise InvalidMessagingInputError(str(exc)) from exc
+
+        try:
+            storage_path, info = self.attachment_storage.save(
+                conversation_id=normalized_conversation_id,
+                filename=filename,
+                content=content,
+            )
+        except AttachmentStorageError as exc:
+            raise RuntimeError(
+                "Attachment storage is temporarily unavailable."
+            ) from exc
+
+        try:
+            message = self.repository.create_attachment_message(
+                conversation_id=normalized_conversation_id,
+                sender_id=current_user_id,
+                storage_path=storage_path,
+                mime_type=info["mime_type"],
+                filename=info["filename"],
+                size_bytes=info["size_bytes"],
+                kind=info["kind"],
+                caption=normalized_caption,
+            )
+        except Exception:
+            try:
+                self.attachment_storage.delete(storage_path)
+            except AttachmentStorageError:
+                logger.exception(
+                    "Could not clean up an uncommitted attachment."
+                )
+            raise
+
+        return self._translate_attachment_after_save(
+            message=message,
+            conversation_id=normalized_conversation_id,
+            sender_id=current_user_id,
+            source_language=source_language,
+            mime_type=info["mime_type"],
+            kind=info["kind"],
+            caption=normalized_caption,
+            content=content,
+        )
+
+    def get_attachment(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> tuple[bytes, str, str]:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        try:
+            normalized_message_id = str(UUID(message_id))
+        except (TypeError, ValueError):
+            raise InvalidMessagingInputError("Invalid message.") from None
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        message = self.repository.get_attachment_message(
+            conversation_id=normalized_conversation_id,
+            message_id=normalized_message_id,
+        )
+        if not isinstance(message, dict):
+            raise ConversationNotFoundError
+
+        try:
+            content = self.attachment_storage.read(
+                message["attachment_storage_path"]
+            )
+        except AttachmentStorageError as exc:
+            raise RuntimeError(
+                "Attachment is temporarily unavailable."
+            ) from exc
+
+        if len(content) != message["attachment_size_bytes"]:
+            raise RuntimeError("Stored attachment failed integrity validation.")
+
+        return (
+            content,
+            message["attachment_mime_type"],
+            message["attachment_filename"],
+        )
+
+    def _transcribe_voice_after_save(
+        self,
+        *,
+        message: dict,
+        conversation_id: str,
+        sender_id: str,
+        source_language: str | None,
+        mime_type: str,
+        content: bytes,
+    ) -> dict:
+        """Enrich a delivered private voice message with Gemini results."""
+        if self.translation_service is None:
+            return message
+
+        try:
+            conversation = self.repository.get_conversation(conversation_id)
+            if not isinstance(conversation, dict):
+                return message
+
+            low = conversation.get("direct_user_low")
+            high = conversation.get("direct_user_high")
+            if sender_id == low:
+                recipient_id = high
+            elif sender_id == high:
+                recipient_id = low
+            else:
+                return message
+
+            sender = self.repository.get_user_profile(sender_id)
+            recipient = self.repository.get_user_profile(recipient_id)
+            if not isinstance(sender, dict) or not isinstance(recipient, dict):
+                return message
+
+            source = source_language or sender.get("preferred_lang")
+            target = recipient.get("preferred_lang")
+            if not isinstance(source, str) or not isinstance(target, str):
+                return message
+
+            transcription, translated = (
+                self.translation_service.transcribe_and_translate(
+                    content, mime_type, source, target
+                )
+            )
+            if not isinstance(transcription, str) or not isinstance(translated, str):
+                return message
+            transcription = transcription.strip()
+            translated = translated.strip()
+            if not transcription and not translated:
+                return message
+
+            enriched_message = self.repository.update_voice_message_translation(
+                conversation_id=conversation_id,
+                message_id=message["message_id"],
+                transcription=transcription,
+                transcription_language=source,
+                translated_text=translated,
+                source_language=source,
+                target_language=target,
+            )
+
+            # Speech playback is optional. Translation remains available even
+            # if synthesis, private storage, or metadata persistence fails.
+            synthesize = getattr(
+                self.translation_service, "synthesize_speech", None
+            )
+            if translated and callable(synthesize):
+                translated_audio_path = None
+                try:
+                    audio_bytes = synthesize(translated, target)
+                    if (
+                        not isinstance(audio_bytes, bytes)
+                        or not 44 <= len(audio_bytes) <= 10 * 1024 * 1024
+                        or audio_bytes[:4] != b"RIFF"
+                        or audio_bytes[8:12] != b"WAVE"
+                    ):
+                        raise ValueError("Gemini returned invalid WAV audio.")
+
+                    translated_audio_path = self.voice_storage.save(
+                        conversation_id=conversation_id,
+                        mime_type="audio/wav",
+                        content=audio_bytes,
+                    )
+                    enriched_message = (
+                        self.repository.update_voice_message_translated_audio(
+                            conversation_id=conversation_id,
+                            message_id=message["message_id"],
+                            storage_path=translated_audio_path,
+                            mime_type="audio/wav",
+                        )
+                    )
+                except Exception:
+                    if translated_audio_path is not None:
+                        try:
+                            self.voice_storage.delete(translated_audio_path)
+                        except Exception:
+                            logger.exception(
+                                "Could not clean up translated voice audio."
+                            )
+                    logger.exception(
+                        "Optional translated voice synthesis failed."
+                    )
+
+            return enriched_message
+        except Exception:
+            # Audio and its message row are already saved. Translation
+            # failures must never discard a successfully uploaded voice note.
+            logger.exception("Voice message transcription or translation failed.")
+            return message
+
+    def send_voice_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        mime_type: str,
+        duration_ms: int,
+        content: bytes,
+        source_language: str | None = None,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        if mime_type not in VOICE_MIME_EXTENSIONS:
+            raise InvalidMessagingInputError("Unsupported audio format.")
+        if type(duration_ms) is not int or not 1 <= duration_ms <= 180000:
+            raise InvalidMessagingInputError("Voice duration must be 1–180 seconds.")
+        if not isinstance(content, bytes) or not 1 <= len(content) <= 10 * 1024 * 1024:
+            raise InvalidMessagingInputError("Voice recording size is invalid.")
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        try:
+            storage_path = self.voice_storage.save(
+                conversation_id=normalized_conversation_id,
+                mime_type=mime_type,
+                content=content,
+            )
+        except VoiceStorageError as exc:
+            raise RuntimeError("Voice recording could not be stored.") from exc
+
+        try:
+            message = self.repository.create_voice_message(
+                conversation_id=normalized_conversation_id,
+                sender_id=current_user_id,
+                storage_path=storage_path,
+                mime_type=mime_type,
+                duration_ms=duration_ms,
+            )
+        except Exception:
+            try:
+                self.voice_storage.delete(storage_path)
+            except VoiceStorageError:
+                pass
+            raise
+
+        return self._transcribe_voice_after_save(
+            message=message,
+            conversation_id=normalized_conversation_id,
+            sender_id=current_user_id,
+            source_language=source_language,
+            mime_type=mime_type,
+            content=content,
+        )
+
+    def get_voice_audio(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> tuple[bytes, str]:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        try:
+            normalized_message_id = str(UUID(message_id))
+        except (TypeError, ValueError):
+            raise InvalidMessagingInputError("Invalid message.") from None
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        message = self.repository.get_voice_message(
+            conversation_id=normalized_conversation_id,
+            message_id=normalized_message_id,
+        )
+        if message is None:
+            raise ConversationNotFoundError
+
+        try:
+            content = self.voice_storage.read(message["audio_storage_path"])
+        except VoiceStorageError as exc:
+            raise RuntimeError("Voice recording is unavailable.") from exc
+        return content, message["audio_mime_type"]
+
+    def _generate_translated_text_audio(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> dict:
+        """Generate and privately cache speech for a translated text message."""
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        try:
+            normalized_message_id = str(UUID(message_id))
+        except (TypeError, ValueError):
+            raise InvalidMessagingInputError("Invalid message.") from None
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        message = self.repository.get_text_message(
+            conversation_id=normalized_conversation_id,
+            message_id=normalized_message_id,
+        )
+        if not isinstance(message, dict):
+            raise ConversationNotFoundError
+
+        if message.get("translated_text_audio_available") is True:
+            return message
+
+        translated = message.get("translated_text")
+        language = message.get("target_language")
+        if (
+            not isinstance(translated, str)
+            or not translated.strip()
+            or not isinstance(language, str)
+            or language not in LANGUAGES
+        ):
+            raise ConversationNotFoundError
+
+        synthesize = getattr(
+            self.translation_service, "synthesize_speech", None
+        )
+        if not callable(synthesize):
+            raise RuntimeError("Translated text audio is unavailable.")
+
+        try:
+            audio = synthesize(translated.strip(), language)
+        except Exception as exc:
+            logger.exception("Translated text speech synthesis failed.")
+            raise RuntimeError(
+                "Translated text audio is temporarily unavailable."
+            ) from exc
+
+        if (
+            not isinstance(audio, bytes)
+            or not 44 <= len(audio) <= 10 * 1024 * 1024
+            or audio[:4] != b"RIFF"
+            or audio[8:12] != b"WAVE"
+        ):
+            raise RuntimeError("Speech service returned invalid audio.")
+
+        storage_path = self.voice_storage.save(
+            conversation_id=normalized_conversation_id,
+            mime_type="audio/wav",
+            content=audio,
+        )
+
+        try:
+            return self.repository.update_text_message_translated_audio(
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+                storage_path=storage_path,
+                mime_type="audio/wav",
+            )
+        except Exception:
+            try:
+                self.voice_storage.delete(storage_path)
+            except Exception:
+                logger.exception("Could not clean up failed text audio storage.")
+            raise
+
+    def prepare_translated_text_audio(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> None:
+        """Prepare translated speech after the text response is delivered."""
+        try:
+            self._generate_translated_text_audio(
+                current_user_id=current_user_id,
+                conversation_id=conversation_id,
+                message_id=message_id,
+            )
+        except Exception:
+            logger.exception(
+                "Background translated-text audio preparation failed."
+            )
+
+    def get_translated_text_audio(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> tuple[bytes, str]:
+        """Return cached WAV audio, generating it on first request if needed."""
+        message = self._generate_translated_text_audio(
+            current_user_id=current_user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+        )
+
+        storage_path = message.get("translated_text_audio_storage_path")
+        if (
+            message.get("translated_text_audio_available") is not True
+            or not isinstance(storage_path, str)
+            or message.get("translated_text_audio_mime_type") != "audio/wav"
+        ):
+            raise RuntimeError("Translated text audio is unavailable.")
+
+        try:
+            content = self.voice_storage.read(storage_path)
+        except VoiceStorageError as exc:
+            raise RuntimeError(
+                "Translated text audio is temporarily unavailable."
+            ) from exc
+
+        return content, "audio/wav"
+
+    def get_translated_voice_audio(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> tuple[bytes, str]:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        try:
+            normalized_message_id = str(UUID(message_id))
+        except (TypeError, ValueError):
+            raise InvalidMessagingInputError("Invalid message.") from None
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        message = self.repository.get_voice_message(
+            conversation_id=normalized_conversation_id,
+            message_id=normalized_message_id,
+        )
+        if (
+            message is None
+            or not message.get("translated_audio_storage_path")
+        ):
+            raise ConversationNotFoundError
+
+        try:
+            content = self.voice_storage.read(
+                message["translated_audio_storage_path"]
+            )
+        except VoiceStorageError as exc:
+            raise RuntimeError(
+                "Translated voice audio is unavailable."
+            ) from exc
+        return content, "audio/wav"
+
+    def list_messages(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        offset: int = 0,
+        limit: int = DEFAULT_PAGE_SIZE,
+    ) -> list[dict]:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+
+        if (
+            type(offset) is not int
+            or not 0 <= offset <= MAX_MESSAGE_OFFSET
+            or type(limit) is not int
+            or not 1 <= limit <= MAX_PAGE_SIZE
+        ):
+            raise InvalidMessagingInputError("Invalid message page.")
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        # The repository returns newest first; return chronological order
+        # for straightforward rendering in the conversation window.
+        messages = self.repository.list_messages(
+            conversation_id=normalized_conversation_id,
+            offset=offset,
+            limit=limit,
+        )
+        return list(reversed(messages))
+
+    def list_incoming_messages(
+        self,
+        *,
+        current_user_id: str,
+        after_created_at: datetime | None = None,
+        after_message_id: UUID | None = None,
+    ) -> dict:
+        if (after_created_at is None) != (after_message_id is None):
+            raise InvalidMessagingInputError(
+                "Both incoming message cursor values are required."
+            )
+
+        if after_created_at is not None:
+            if (
+                not isinstance(after_created_at, datetime)
+                or after_created_at.tzinfo is None
+                or after_created_at.utcoffset() is None
+                or not isinstance(after_message_id, UUID)
+            ):
+                raise InvalidMessagingInputError(
+                    "Invalid incoming message cursor."
+                )
+
+        return self.repository.list_incoming_messages(
+            user_id=current_user_id,
+            after_created_at=after_created_at,
+            after_message_id=after_message_id,
+            limit=MAX_PAGE_SIZE,
+        )
+
+    def mark_conversation_read(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+    ) -> None:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+        if not self.repository.mark_conversation_read(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+    def record_presence(self, *, current_user_id: str) -> None:
+        self.repository.record_presence(user_id=current_user_id)

@@ -19,6 +19,34 @@ from app.core.config import settings
 from app.core.supabase import create_supabase_client
 from app.main import app
 from app.services.rate_limits import RateLimitService
+from app.api.dependencies import get_email_verification_service
+from app.repositories.supabase_auth import SupabaseAuthRepository
+from app.services.email_verification import EmailVerificationService
+from threading import Lock
+
+
+_verification_tokens = {}
+_verification_tokens_lock = Lock()
+
+
+@pytest.fixture(autouse=True)
+def integration_email_verification():
+    class CapturingDelivery:
+        def send_verification_email(self, *, recipient, token):
+            with _verification_tokens_lock:
+                _verification_tokens[recipient.lower()] = token
+
+    def get_test_verification_service():
+        repository = SupabaseAuthRepository(create_supabase_client(settings))
+        return EmailVerificationService(repository, CapturingDelivery())
+
+    _verification_tokens.clear()
+    app.dependency_overrides[get_email_verification_service] = (
+        get_test_verification_service
+    )
+    yield
+    app.dependency_overrides.pop(get_email_verification_service, None)
+    _verification_tokens.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -29,12 +57,45 @@ def integration_rate_limits(monkeypatch):
         {
             "auth_login": (1000, 60),
             "auth_register": (1000, 3600),
+            "auth_verify_email": (1000, 3600),
         },
     )
 
 
 def _trusted_origin():
     return "http" + "://" + "localhost:3000"
+
+
+def _register_and_verify(client, username, password, display_name="Integration Tester"):
+    email = username + "@example.com"
+    origin = _trusted_origin()
+
+    registered = client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": username,
+            "email": email,
+            "display_name": display_name,
+            "preferred_lang": "English",
+            "password": password,
+        },
+        headers={"Origin": origin},
+    )
+    assert registered.status_code == 201, registered.text
+
+    with _verification_tokens_lock:
+        token = _verification_tokens.get(email.lower())
+
+    assert token, f"No verification email was captured for {email}."
+
+    verified = client.post(
+        "/api/v1/auth/verify-email",
+        json={"token": token},
+        headers={"Origin": origin},
+    )
+    assert verified.status_code == 200, verified.text
+
+    return registered
 
 
 def test_registration_login_logout_round_trip():
@@ -66,35 +127,20 @@ def test_registration_login_logout_round_trip():
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
-            registered = client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Integration Tester",
-                    "preferred_lang": "English",
-                    "password": password,
-                },
-                headers={"Origin": origin},
+            registered = _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Integration Tester",
             )
-            assert registered.status_code == 201, registered.text
 
-            profile = registered.json()["user"]
-            assert profile["username"] == username
-            assert "nowv_id" not in profile
-            assert "password_hash" not in profile
-
-            registration_token = client.cookies.get(cookie_name)
-            assert registration_token
-
-            cookie_header = registered.headers.get("set-cookie", "").lower()
-            assert "httponly" in cookie_header
-            assert "samesite=lax" in cookie_header
-            assert ("secure" in cookie_header) == settings.session_cookie_secure
-            assert "path=/" in cookie_header
+            assert registered.json()["email"] == username + "@example.com"
+            assert "user" not in registered.json()
+            assert "set-cookie" not in registered.headers
 
             rows = (
                 db.table("nowv_users")
-                .select("nowv_id,username,password_hash")
+                .select("nowv_id,username,password_hash,email_verified_at")
                 .eq("username", username)
                 .execute()
                 .data
@@ -102,10 +148,9 @@ def test_registration_login_logout_round_trip():
             assert len(rows) == 1
             user_id = rows[0]["nowv_id"]
             assert rows[0]["password_hash"].startswith("$argon2id$")
+            assert rows[0]["email_verified_at"] is not None
 
-            me = client.get("/api/v1/auth/me")
-            assert me.status_code == 200
-            assert me.json()["user"]["username"] == username
+            assert client.get("/api/v1/auth/me").status_code == 401
 
             logged_in = client.post(
                 "/api/v1/auth/login",
@@ -116,7 +161,12 @@ def test_registration_login_logout_round_trip():
 
             login_token = client.cookies.get(cookie_name)
             assert login_token
-            assert login_token != registration_token
+
+            cookie_header = logged_in.headers.get("set-cookie", "").lower()
+            assert "httponly" in cookie_header
+            assert "samesite=lax" in cookie_header
+            assert ("secure" in cookie_header) == settings.session_cookie_secure
+            assert "path=/" in cookie_header
 
             assert client.get("/api/v1/auth/me").status_code == 200
 
@@ -136,18 +186,13 @@ def test_registration_login_logout_round_trip():
             client.cookies.set(cookie_name, login_token)
             assert client.get("/api/v1/auth/me").status_code == 401
 
-            client.cookies.set(cookie_name, registration_token)
-            assert client.get("/api/v1/auth/me").status_code == 200
-
-            client.cookies.set(cookie_name, registration_token)
-            assert client.get("/api/v1/auth/me").status_code == 200
-
             second_login = client.post(
                 "/api/v1/auth/login",
                 json={"identifier": username, "password": password},
                 headers={"Origin": origin},
             )
             assert second_login.status_code == 200, second_login.text
+
             from http.cookies import SimpleCookie
 
             response_cookie = SimpleCookie()
@@ -155,17 +200,17 @@ def test_registration_login_logout_round_trip():
             assert cookie_name in response_cookie
             second_login_token = response_cookie[cookie_name].value
             assert second_login_token
-            assert second_login_token not in (registration_token, login_token)
+            assert second_login_token != login_token
 
-            client.cookies.set(cookie_name, registration_token)
+            client.cookies.set(cookie_name, second_login_token)
             all_logged_out = client.post(
                 "/api/v1/auth/logout-all",
                 headers={"Origin": origin},
             )
             assert all_logged_out.status_code == 200
-            assert all_logged_out.json()["revoked_sessions"] == 2
+            assert all_logged_out.json()["revoked_sessions"] == 1
 
-            for token in (registration_token, login_token, second_login_token):
+            for token in (login_token, second_login_token):
                 client.cookies.set(cookie_name, token)
                 assert client.get("/api/v1/auth/me").status_code == 401
 
@@ -176,7 +221,7 @@ def test_registration_login_logout_round_trip():
                 .execute()
                 .data
             )
-            assert len(sessions) == 3
+            assert len(sessions) == 2
             assert all(row["revoked_at"] is not None for row in sessions)
 
     finally:
@@ -221,17 +266,12 @@ def test_auth_failure_paths_and_login_lockout():
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
-            registered = client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Failure Tester",
-                    "preferred_lang": "English",
-                    "password": password,
-                },
-                headers={"Origin": origin},
+            registered = _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Failure Tester",
             )
-            assert registered.status_code == 201, registered.text
 
             rows = (
                 db.table("nowv_users")
@@ -252,6 +292,7 @@ def test_auth_failure_paths_and_login_lockout():
                 "/api/v1/auth/register",
                 json={
                     "username": username,
+                    "email": username + "@example.com",
                     "display_name": "Duplicate Tester",
                     "preferred_lang": "English",
                     "password": password,
@@ -372,6 +413,7 @@ def test_concurrent_registration_same_username():
                 "/api/v1/auth/register",
                 json={
                     "username": username,
+                    "email": username + "@example.com",
                     "display_name": "Concurrent Tester",
                     "preferred_lang": "English",
                     "password": password,
@@ -415,7 +457,7 @@ def test_concurrent_registration_same_username():
             .execute()
             .data
         )
-        assert len(sessions) == 1
+        assert len(sessions) == 0
 
     finally:
         cleanup_sql = (
@@ -473,17 +515,12 @@ def test_concurrent_logins_create_independent_sessions():
     try:
         # Create the account before starting concurrent login requests.
         with TestClient(app, client=("127.0.0.1", 12345)) as seed_client:
-            registered = seed_client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Login Concurrency Tester",
-                    "preferred_lang": "English",
-                    "password": password,
-                },
-                headers={"Origin": origin},
+            _register_and_verify(
+                seed_client,
+                username,
+                password,
+                display_name="Login Concurrency Tester",
             )
-            assert registered.status_code == 201, registered.text
 
         users = (
             db.table("nowv_users")
@@ -550,9 +587,9 @@ def test_concurrent_logins_create_independent_sessions():
             .data
         )
 
-        # One registration session plus five independent login sessions.
-        assert len(sessions) == worker_count + 1
-        assert len({row["token_hash"] for row in sessions}) == worker_count + 1
+        # Five independent login sessions; registration creates none.
+        assert len(sessions) == worker_count
+        assert len({row["token_hash"] for row in sessions}) == worker_count
         assert all(row["revoked_at"] is None for row in sessions)
 
     finally:
@@ -599,17 +636,12 @@ def test_concurrent_failed_logins_enforce_atomic_lockout():
     db = create_supabase_client(settings)
 
     with TestClient(app, client=("127.0.0.1", 12345)) as client:
-        registered = client.post(
-            "/api/v1/auth/register",
-            json={
-                "username": username,
-                "display_name": "Lockout Test",
-                "preferred_lang": "en",
-                "password": password,
-            },
-            headers={"Origin": origin},
+        _register_and_verify(
+            client,
+            username,
+            password,
+            display_name="Lockout Test",
         )
-    assert registered.status_code == 201, registered.text
 
     users = (
         db.table("nowv_users")
@@ -720,20 +752,21 @@ def test_concurrent_logout_and_session_renewal():
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
-            registered = client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Session Race",
-                    "preferred_lang": "en",
-                    "password": password,
-                },
+            _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Session Race",
+            )
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
                 headers={"Origin": origin},
             )
-            assert registered.status_code == 201, registered.text
+            assert login.status_code == 200, login.text
             token = client.cookies.get(cookie_name)
 
-        assert token, "Registration did not issue a session cookie."
+        assert token, "Login did not issue a session cookie."
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         barrier = Barrier(2)
 
@@ -823,17 +856,18 @@ def test_sessions_are_isolated_between_accounts():
                 (client_a, username_a),
                 (client_b, username_b),
             ):
-                response = client.post(
-                    "/api/v1/auth/register",
-                    json={
-                        "username": username,
-                        "display_name": "Isolation Tester",
-                        "preferred_lang": "English",
-                        "password": password,
-                    },
+                _register_and_verify(
+                    client,
+                    username,
+                    password,
+                    display_name="Isolation Tester",
+                )
+                login = client.post(
+                    "/api/v1/auth/login",
+                    json={"identifier": username, "password": password},
                     headers={"Origin": origin},
                 )
-                assert response.status_code == 201, response.text
+                assert login.status_code == 200, login.text
 
             user_b = (
                 db.table("nowv_users")
@@ -899,17 +933,12 @@ def test_login_rejects_attacker_chosen_session_token():
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as victim:
-            registered = victim.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Fixation Tester",
-                    "preferred_lang": "English",
-                    "password": password,
-                },
-                headers={"Origin": origin},
+            _register_and_verify(
+                victim,
+                username,
+                password,
+                display_name="Fixation Tester",
             )
-            assert registered.status_code == 201, registered.text
 
             victim.cookies.set(cookie_name, attacker_token)
 
@@ -972,17 +1001,19 @@ def test_expired_sessions_are_rejected(expires_delta, absolute_delta):
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
-            registered = client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Expiry Tester",
-                    "preferred_lang": "English",
-                    "password": "NowV-Local-Integration-2026!",
-                },
+            password = "NowV-Local-Integration-2026!"
+            _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Expiry Tester",
+            )
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
                 headers={"Origin": origin},
             )
-            assert registered.status_code == 201, registered.text
+            assert login.status_code == 200, login.text
 
             token = client.cookies.get(cookie_name)
             assert token
@@ -1029,17 +1060,19 @@ def test_session_renewal_never_exceeds_absolute_expiry():
 
     try:
         with TestClient(app, client=("127.0.0.1", 12345)) as client:
-            registered = client.post(
-                "/api/v1/auth/register",
-                json={
-                    "username": username,
-                    "display_name": "Expiry Cap Tester",
-                    "preferred_lang": "English",
-                    "password": "NowV-Local-Integration-2026!",
-                },
+            password = "NowV-Local-Integration-2026!"
+            _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Expiry Cap Tester",
+            )
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
                 headers={"Origin": origin},
             )
-            assert registered.status_code == 201, registered.text
+            assert login.status_code == 200, login.text
 
             token = client.cookies.get(cookie_name)
             assert token
@@ -1089,6 +1122,116 @@ def test_session_renewal_never_exceeds_absolute_expiry():
         )
         if cleanup.returncode != 0:
             pytest.fail("Expiry cap test cleanup failed: " + cleanup.stderr)
+
+
+def test_profile_update_persists_in_local_supabase():
+    assert settings.environment == "test"
+    assert settings.supabase_configured
+
+    api_host = urlsplit(settings.supabase_url).hostname
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db_host = urlsplit(db_url).hostname
+
+    assert api_host in {"127.0.0.1", "localhost"}
+    assert db_host in {"127.0.0.1", "localhost"}
+
+    origin = _trusted_origin()
+    assert origin in settings.trusted_origins
+
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+    username = "profile_it_" + secrets.token_hex(6)
+    password = "NowV-Profile-Integration-2026!"
+    db = create_supabase_client(settings)
+
+    cleanup_sql = (
+        "DELETE FROM public.nowv_user_sessions "
+        "WHERE user_id IN (SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username = '{username}');\n"
+        f"DELETE FROM public.nowv_users WHERE username = '{username}';\n"
+    )
+
+    try:
+        with TestClient(app, client=("127.0.0.1", 12345)) as client:
+            registered = _register_and_verify(
+                client,
+                username,
+                password,
+                display_name="Original Profile",
+            )
+            assert registered.status_code == 201
+
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"identifier": username, "password": password},
+                headers={"Origin": origin},
+            )
+            assert login.status_code == 200, login.text
+            assert client.cookies.get(settings.session_cookie_name)
+
+            updated = client.patch(
+                "/api/v1/auth/profile",
+                json={
+                    "display_name": "Updated Profile",
+                    "preferred_lang": "French",
+                },
+                headers={"Origin": origin},
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["user"] == {
+                "username": username,
+                "display_name": "Updated Profile",
+                "preferred_lang": "French",
+            }
+
+            current = client.get("/api/v1/auth/me")
+            assert current.status_code == 200, current.text
+            assert current.json()["user"] == updated.json()["user"]
+
+            rows = (
+                db.table("nowv_users")
+                .select("username,display_name,preferred_lang")
+                .eq("username", username)
+                .execute()
+                .data
+            )
+            assert len(rows) == 1
+            assert rows[0] == {
+                "username": username,
+                "display_name": "Updated Profile",
+                "preferred_lang": "French",
+            }
+    finally:
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d", db_url,
+                "-X",
+                "-v", "ON_ERROR_STOP=1",
+                "-c", cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Profile integration test cleanup failed: "
+                + cleanup.stderr
+            )
+
+
+def test_profile_update_rejects_missing_session():
+    with TestClient(app, client=("127.0.0.1", 12345)) as client:
+        response = client.patch(
+            "/api/v1/auth/profile",
+            json={
+                "display_name": "Unauthorized",
+                "preferred_lang": "French",
+            },
+            headers={"Origin": _trusted_origin()},
+        )
+
+    assert response.status_code == 401, response.text
 
 
 def test_me_rejects_missing_session():
@@ -1195,6 +1338,7 @@ def test_registration_rate_limit_is_enforced_by_local_postgres(monkeypatch):
                     "/api/v1/auth/register",
                     json={
                         "username": username,
+                        "email": username + "@example.com",
                         "display_name": "Rate Limit Tester",
                         "preferred_lang": "English",
                         "password": "NowV-Local-Integration-2026!",
@@ -1212,6 +1356,7 @@ def test_registration_rate_limit_is_enforced_by_local_postgres(monkeypatch):
                 "/api/v1/auth/register",
                 json={
                     "username": usernames[2],
+                    "email": usernames[2] + "@example.com",
                     "display_name": "Rate Limit Tester",
                     "preferred_lang": "English",
                     "password": "NowV-Local-Integration-2026!",

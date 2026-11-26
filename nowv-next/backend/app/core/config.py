@@ -38,8 +38,27 @@ class Settings(BaseSettings):
     # Server-side Supabase credentials.
     supabase_url: str | None = None
     supabase_service_key: SecretStr | None = Field(default=None, repr=False)
+    # Optional server-side Gemini integration.
+    gemini_api_key: SecretStr | None = Field(
+        default=None,
+        repr=False,
+        validation_alias="GEMINI_API_KEY",
+    )
+    gemini_translation_model: str = "gemini-3.8-flash"
+    gemini_fallback_model: str = "gemini-3.5-flash-lite"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    gemini_tts_fallback_model: str = "gemini-3.8-flash-lite-tts"
     # Stable secret used to HMAC-hash rate-limit client identities.
     rate_limit_hmac_secret: SecretStr | None = Field(default=None, repr=False)
+
+    # Outbound email delivery (Namecheap Private Email SMTP).
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=465, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = Field(default=None, repr=False)
+    email_from: str | None = None
+    email_from_name: str = "NowV"
+    frontend_url: str | None = None
 
     # Authentication session policies.
     session_absolute_lifetime_days: int = Field(default=30, ge=1, le=365)
@@ -52,8 +71,22 @@ class Settings(BaseSettings):
     session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     @property
+    def email_delivery_configured(self) -> bool:
+        return all((
+            self.smtp_host,
+            self.smtp_username,
+            self.smtp_password,
+            self.email_from,
+            self.frontend_url,
+        ))
+
+    @property
     def supabase_configured(self) -> bool:
         return bool(self.supabase_url and self.supabase_service_key)
+
+    @property
+    def gemini_configured(self) -> bool:
+        return self.gemini_api_key is not None
 
     @model_validator(mode="after")
     def validate_security_settings(self):
@@ -72,6 +105,43 @@ class Settings(BaseSettings):
             secret = self.rate_limit_hmac_secret.get_secret_value()
             if len(secret.encode("utf-8")) < 32:
                 raise ValueError("Rate-limit HMAC secret must be at least 32 bytes.")
+        email_settings = (
+            self.smtp_host,
+            self.smtp_username,
+            self.smtp_password,
+            self.email_from,
+            self.frontend_url,
+        )
+        if any(value is not None and value != "" for value in email_settings):
+            if not self.email_delivery_configured:
+                raise ValueError(
+                    "Email delivery settings must be configured together."
+                )
+
+        if self.email_delivery_configured:
+            parsed_frontend = urlsplit(self.frontend_url)
+            if (
+                parsed_frontend.scheme not in {"http", "https"}
+                or not parsed_frontend.netloc
+                or parsed_frontend.path not in {"", "/"}
+                or parsed_frontend.query
+                or parsed_frontend.fragment
+                or parsed_frontend.username is not None
+                or parsed_frontend.password is not None
+            ):
+                raise ValueError("Frontend URL must be an HTTP(S) origin.")
+            if (
+                self.frontend_url.rstrip("/") not in self.trusted_origins
+            ):
+                raise ValueError(
+                    "Frontend URL must also be listed in trusted origins."
+                )
+            if not self.smtp_host.strip() or "/" in self.smtp_host:
+                raise ValueError("SMTP host is invalid.")
+            if not self.smtp_username.strip() or not self.email_from.strip():
+                raise ValueError("SMTP username and sender address are required.")
+
+
         if self.environment == "production":
             if self.rate_limit_hmac_secret is None:
                 raise ValueError("Production requires a rate-limit HMAC secret.")
@@ -121,6 +191,9 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production Supabase URL must use HTTPS."
                 )
+
+        if self.environment == "production" and not self.email_delivery_configured:
+            raise ValueError("Production requires email delivery configuration.")
 
         return self
 

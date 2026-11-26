@@ -1,0 +1,694 @@
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api.dependencies import (
+    get_current_session,
+    get_messaging_service,
+    require_trusted_origin,
+)
+from app.main import app
+from app.services.messaging import (
+    ConversationNotFoundError,
+    InvalidMessagingInputError,
+    RecipientNotFoundError,
+)
+
+
+USER_ID = "NOWV-API1234"
+OTHER_USER_ID = "NOWV-OTHER001"
+CONVERSATION_ID = "5ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+
+
+class FakeMessagingService:
+    def __init__(self):
+        self.search_calls = []
+        self.create_conversation_calls = []
+        self.list_conversations_calls = []
+        self.send_calls = []
+        self.history_calls = []
+
+        self.create_error = None
+        self.send_error = None
+        self.history_error = None
+        self.incoming_calls = []
+        self.incoming_error = None
+        self.incoming_result = {
+            "server_time": "2026-11-25T14:00:00+00:00",
+            "messages": [],
+        }
+        self.presence_calls = []
+        self.read_calls = []
+        self.read_error = None
+        self.voice_send_calls = []
+        self.voice_audio_calls = []
+        self.voice_send_error = None
+        self.voice_audio_error = None
+        self.attachment_send_calls = []
+        self.attachment_send_error = None
+        self.attachment_download_calls = []
+        self.attachment_download_error = None
+
+    def send_attachment_message(self, **kwargs):
+        self.attachment_send_calls.append(kwargs)
+        if self.attachment_send_error:
+            raise self.attachment_send_error
+        return {
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "conversation_id": kwargs["conversation_id"],
+            "sender_id": kwargs["current_user_id"],
+            "body": "Attachment",
+            "message_type": "attachment",
+            "attachment_filename": kwargs["filename"],
+        }
+
+    def get_attachment(self, **kwargs):
+        self.attachment_download_calls.append(kwargs)
+        if self.attachment_download_error:
+            raise self.attachment_download_error
+        return b"private attachment", "image/jpeg", "product photo.jpg"
+
+    def send_voice_message(self, **kwargs):
+        self.voice_send_calls.append(kwargs)
+        if self.voice_send_error:
+            raise self.voice_send_error
+        return {
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "conversation_id": kwargs["conversation_id"],
+            "sender_id": kwargs["current_user_id"],
+            "body": "Voice message",
+            "message_type": "voice",
+            "audio_duration_ms": kwargs["duration_ms"],
+        }
+
+    def get_voice_audio(self, **kwargs):
+        self.voice_audio_calls.append(kwargs)
+        if self.voice_audio_error:
+            raise self.voice_audio_error
+        return b"fake-audio", "audio/webm"
+
+    def list_incoming_messages(self, **kwargs):
+        self.incoming_calls.append(kwargs)
+        if self.incoming_error:
+            raise self.incoming_error
+        return self.incoming_result
+
+    def record_presence(self, **kwargs):
+        self.presence_calls.append(kwargs)
+
+    def mark_conversation_read(self, **kwargs):
+        self.read_calls.append(kwargs)
+        if self.read_error:
+            raise self.read_error
+
+    def search_users(self, **kwargs):
+        self.search_calls.append(kwargs)
+        return [{
+            "nowv_id": OTHER_USER_ID,
+            "username": "other_user",
+            "display_name": "Other User",
+            "preferred_lang": "English",
+        }]
+
+    def create_or_get_direct_conversation(self, **kwargs):
+        self.create_conversation_calls.append(kwargs)
+        if self.create_error:
+            raise self.create_error
+        return {
+            "conversation_id": CONVERSATION_ID,
+            "created": True,
+            "other_user": {
+                "nowv_id": OTHER_USER_ID,
+                "username": "other_user",
+                "display_name": "Other User",
+                "preferred_lang": "English",
+            },
+        }
+
+    def list_conversations(self, **kwargs):
+        self.list_conversations_calls.append(kwargs)
+        return []
+
+    def send_message(self, **kwargs):
+        self.send_calls.append(kwargs)
+        if self.send_error:
+            raise self.send_error
+        return {
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "conversation_id": kwargs["conversation_id"],
+            "sender_id": kwargs["current_user_id"],
+            "body": kwargs["body"],
+        }
+
+    def list_messages(self, **kwargs):
+        self.history_calls.append(kwargs)
+        if self.history_error:
+            raise self.history_error
+        return [{
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Hello",
+        }]
+
+
+@pytest.fixture
+def client():
+    service = FakeMessagingService()
+    session = SimpleNamespace(user_id=USER_ID)
+
+    app.dependency_overrides[get_current_session] = lambda: session
+    app.dependency_overrides[get_messaging_service] = lambda: service
+    app.dependency_overrides[require_trusted_origin] = lambda: None
+
+    with TestClient(app) as test_client:
+        yield test_client, service
+
+    app.dependency_overrides.clear()
+
+
+def test_search_users_uses_authenticated_user(client):
+    test_client, service = client
+
+    response = test_client.get(
+        "/api/v1/messaging/users",
+        params={"query": "oth", "limit": 10},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["users"][0]["nowv_id"] == OTHER_USER_ID
+    assert service.search_calls == [{
+        "current_user_id": USER_ID,
+        "query": "oth",
+        "limit": 10,
+    }]
+
+
+def test_search_users_rejects_short_query(client):
+    test_client, service = client
+
+    response = test_client.get(
+        "/api/v1/messaging/users",
+        params={"query": "a"},
+    )
+
+    assert response.status_code == 422
+    assert service.search_calls == []
+
+
+def test_create_conversation_uses_authenticated_user(client):
+    test_client, service = client
+
+    response = test_client.post(
+        "/api/v1/messaging/conversations",
+        json={"other_user_id": OTHER_USER_ID},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["conversation"]["conversation_id"] == (
+        CONVERSATION_ID
+    )
+    assert service.create_conversation_calls == [{
+        "current_user_id": USER_ID,
+        "other_user_id": OTHER_USER_ID,
+    }]
+
+
+def test_create_conversation_rejects_unknown_recipient(client):
+    test_client, service = client
+    service.create_error = RecipientNotFoundError()
+
+    response = test_client.post(
+        "/api/v1/messaging/conversations",
+        json={"other_user_id": "NOWV-MISSING001"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Recipient not found."
+
+
+def test_create_conversation_rejects_client_supplied_user_id(client):
+    test_client, service = client
+
+    response = test_client.post(
+        "/api/v1/messaging/conversations",
+        json={
+            "other_user_id": OTHER_USER_ID,
+            "user_id": "NOWV-ATTACKER001",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service.create_conversation_calls == []
+
+
+def test_list_conversations_uses_authenticated_user(client):
+    test_client, service = client
+
+    response = test_client.get(
+        "/api/v1/messaging/conversations",
+        params={"limit": 25},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"conversations": []}
+    assert service.list_conversations_calls == [{
+        "current_user_id": USER_ID,
+        "limit": 25,
+    }]
+
+
+def test_send_message_uses_authenticated_sender(client):
+    test_client, service = client
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={"body": "Hello from the API"},
+    )
+
+    assert response.status_code == 201
+    assert response.json()["message"]["sender_id"] == USER_ID
+    assert service.send_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Hello from the API",
+    }]
+
+
+def test_send_message_rejects_client_supplied_sender_id(client):
+    test_client, service = client
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={
+            "body": "Spoofed message",
+            "sender_id": "NOWV-ATTACKER001",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service.send_calls == []
+
+
+def test_send_message_returns_not_found_for_non_member(client):
+    test_client, service = client
+    service.send_error = ConversationNotFoundError()
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={"body": "Unauthorized"},
+    )
+
+    assert response.status_code == 404
+    assert service.send_calls
+
+
+def test_send_message_rejects_oversized_body(client):
+    test_client, service = client
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={"body": "x" * 4001},
+    )
+
+    assert response.status_code == 422
+    assert service.send_calls == []
+
+
+def test_upload_voice_message_uses_authenticated_user(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/voice",
+        files={"audio": ("note.webm", b"audio-data", "audio/webm")},
+        data={"duration_ms": "4200"},
+    )
+    assert response.status_code == 201
+    assert response.json()["message"]["message_type"] == "voice"
+    assert service.voice_send_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "mime_type": "audio/webm",
+        "duration_ms": 4200,
+        "content": b"audio-data",
+    }]
+
+
+def test_upload_voice_message_rejects_unsupported_type(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/voice",
+        files={"audio": ("note.txt", b"not-audio", "text/plain")},
+        data={"duration_ms": "1000"},
+    )
+    assert response.status_code == 415
+    assert service.voice_send_calls == []
+
+
+def test_upload_voice_message_rejects_non_member(client):
+    test_client, service = client
+    service.voice_send_error = ConversationNotFoundError()
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/voice",
+        files={"audio": ("note.webm", b"audio-data", "audio/webm")},
+        data={"duration_ms": "1000"},
+    )
+    assert response.status_code == 404
+
+
+def test_get_voice_audio_uses_authenticated_user_and_private_headers(client):
+    test_client, service = client
+    message_id = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}"
+        f"/messages/{message_id}/audio"
+    )
+    assert response.status_code == 200
+    assert response.content == b"fake-audio"
+    assert response.headers["content-type"] == "audio/webm"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert service.voice_audio_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": message_id,
+    }]
+
+
+def test_get_voice_audio_hides_non_member_conversations(client):
+    test_client, service = client
+    service.voice_audio_error = ConversationNotFoundError()
+    message_id = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}"
+        f"/messages/{message_id}/audio"
+    )
+    assert response.status_code == 404
+
+
+def test_list_messages_uses_authenticated_user(client):
+    test_client, service = client
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        params={"offset": 10, "limit": 20},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["messages"][0]["body"] == "Hello"
+    assert service.history_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "offset": 10,
+        "limit": 20,
+    }]
+
+
+def test_list_messages_returns_not_found_for_non_member(client):
+    test_client, service = client
+    service.history_error = ConversationNotFoundError()
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages"
+    )
+
+    assert response.status_code == 404
+    assert service.history_calls
+
+
+def test_list_incoming_messages_uses_authenticated_user_and_cursor(client):
+    test_client, service = client
+    response = test_client.get(
+        "/api/v1/messaging/incoming-messages",
+        params={
+            "after_created_at": "2026-11-25T14:00:00+00:00",
+            "after_message_id": "11111111-1111-4111-8111-111111111111",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == service.incoming_result
+    call = service.incoming_calls[0]
+    assert call["current_user_id"] == USER_ID
+    assert call["after_created_at"].isoformat() == "2026-11-25T14:00:00+00:00"
+    assert str(call["after_message_id"]) == (
+        "11111111-1111-4111-8111-111111111111"
+    )
+    assert len(service.incoming_calls) == 1
+
+
+def test_list_incoming_messages_establishes_baseline(client):
+    test_client, service = client
+    response = test_client.get(
+        "/api/v1/messaging/incoming-messages"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == service.incoming_result
+    assert service.incoming_calls == [{
+        "current_user_id": USER_ID,
+        "after_created_at": None,
+        "after_message_id": None,
+    }]
+
+
+def test_list_incoming_messages_rejects_incomplete_cursor(client):
+    test_client, service = client
+    response = test_client.get(
+        "/api/v1/messaging/incoming-messages",
+        params={"after_created_at": "2026-11-25T14:00:00+00:00"},
+    )
+
+    assert response.status_code == 422
+    assert service.incoming_calls == []
+
+
+def test_list_incoming_messages_rejects_invalid_query_types(client):
+    test_client, service = client
+    response = test_client.get(
+        "/api/v1/messaging/incoming-messages",
+        params={
+            "after_created_at": "not-a-timestamp",
+            "after_message_id": "not-a-uuid",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service.incoming_calls == []
+
+
+def test_messaging_requires_authenticated_session():
+    app.dependency_overrides.clear()
+
+    with TestClient(app) as test_client:
+        response = test_client.get(
+            "/api/v1/messaging/users",
+            params={"query": "oth"},
+        )
+
+    assert response.status_code == 401
+    app.dependency_overrides.clear()
+
+
+def test_messaging_write_requires_trusted_origin():
+    service = FakeMessagingService()
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_current_session] = (
+        lambda: SimpleNamespace(user_id=USER_ID)
+    )
+    app.dependency_overrides[get_messaging_service] = lambda: service
+
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post(
+                "/api/v1/messaging/conversations",
+                json={"other_user_id": OTHER_USER_ID},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+    assert service.create_conversation_calls == []
+
+
+def test_record_presence_uses_authenticated_user_and_returns_204(client):
+    test_client, service = client
+    response = test_client.post("/api/v1/messaging/presence")
+    assert response.status_code == 204
+    assert response.content == b""
+    assert service.presence_calls == [{"current_user_id": USER_ID}]
+
+
+def test_mark_conversation_read_uses_authenticated_user_and_returns_204(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/read"
+    )
+    assert response.status_code == 204
+    assert response.content == b""
+    assert service.read_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+    }]
+
+
+def test_mark_conversation_read_returns_not_found_for_non_member(client):
+    test_client, service = client
+    service.read_error = ConversationNotFoundError()
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/read"
+    )
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Conversation not found."
+    assert service.read_calls
+
+
+def test_mark_conversation_read_rejects_invalid_conversation_id(client):
+    test_client, service = client
+    service.read_error = InvalidMessagingInputError("Invalid conversation ID.")
+    response = test_client.post(
+        "/api/v1/messaging/conversations/not-a-uuid/read"
+    )
+    assert response.status_code == 422
+    assert service.read_calls
+
+
+def test_upload_attachment_uses_authenticated_user_and_file_content(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/attachments",
+        files={
+            "attachment": (
+                "product photo.jpg",
+                b"jpeg-content",
+                "application/octet-stream",
+            )
+        },
+        data={
+            "caption": "A product photo",
+            "source_language": "English",
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["message"]["message_type"] == "attachment"
+    assert service.attachment_send_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "filename": "product photo.jpg",
+        "content": b"jpeg-content",
+        "caption": "A product photo",
+        "source_language": "English",
+    }]
+
+
+def test_upload_attachment_rejects_oversized_file(client, monkeypatch):
+    from app.api import messaging as messaging_api
+
+    test_client, service = client
+    monkeypatch.setattr(messaging_api, "MAX_ATTACHMENT_BYTES", 8)
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/attachments",
+        files={"attachment": ("large.jpg", b"x" * 9, "image/jpeg")},
+    )
+
+    assert response.status_code == 413
+    assert service.attachment_send_calls == []
+
+
+def test_upload_attachment_maps_invalid_input_to_422(client):
+    test_client, service = client
+    service.attachment_send_error = InvalidMessagingInputError(
+        "Unsupported attachment format."
+    )
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/attachments",
+        files={"attachment": ("bad.exe", b"content", "application/octet-stream")},
+    )
+
+    assert response.status_code == 422
+
+
+def test_upload_attachment_hides_non_member_conversation(client):
+    test_client, service = client
+    service.attachment_send_error = ConversationNotFoundError()
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/attachments",
+        files={"attachment": ("photo.jpg", b"content", "image/jpeg")},
+    )
+
+    assert response.status_code == 404
+
+
+def test_get_attachment_uses_authenticated_user_and_private_headers(client):
+    test_client, service = client
+    message_id = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}"
+        f"/messages/{message_id}/attachment"
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"private attachment"
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"] == (
+        "attachment; filename*=UTF-8''product%20photo.jpg"
+    )
+    assert service.attachment_download_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": message_id,
+    }]
+
+
+def test_get_attachment_hides_non_member_conversation(client):
+    test_client, service = client
+    service.attachment_download_error = ConversationNotFoundError()
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}"
+        "/messages/1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901/attachment"
+    )
+
+    assert response.status_code == 404
+
+
+def test_get_attachment_maps_invalid_message_to_422(client):
+    test_client, service = client
+    service.attachment_download_error = InvalidMessagingInputError(
+        "Invalid message."
+    )
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}"
+        "/messages/not-a-uuid/attachment"
+    )
+
+    assert response.status_code == 422
+
+
+def test_attachment_upload_requires_trusted_origin():
+    service = FakeMessagingService()
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_current_session] = (
+        lambda: SimpleNamespace(user_id=USER_ID)
+    )
+    app.dependency_overrides[get_messaging_service] = lambda: service
+
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post(
+                f"/api/v1/messaging/conversations/{CONVERSATION_ID}/attachments",
+                files={"attachment": ("photo.jpg", b"content", "image/jpeg")},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+    assert service.attachment_send_calls == []

@@ -26,6 +26,8 @@ class FakeAuthRepository:
                 return user
             if user.get("username") == identifier:
                 return user
+            if user.get("email") == identifier:
+                return user
         return None
 
     def get_user_by_id(self, user_id):
@@ -34,6 +36,12 @@ class FakeAuthRepository:
     def username_exists(self, username):
         return any(
             user.get("username") == username
+            for user in self.users.values()
+        )
+
+    def email_exists(self, email):
+        return any(
+            user.get("email") == email
             for user in self.users.values()
         )
 
@@ -52,6 +60,10 @@ class FakeAuthRepository:
             from app.repositories.supabase_auth import UsernameTakenError
             raise UsernameTakenError()
         self.users[user_id]["username"] = username
+
+    def update_profile(self, *, user_id, display_name, preferred_lang):
+        self.users[user_id]["display_name"] = display_name
+        self.users[user_id]["preferred_lang"] = preferred_lang
 
     def is_login_locked(self, key):
         return self.attempts.get(key, 0) >= 5
@@ -118,11 +130,72 @@ def setup_auth():
     return service, repository
 
 
+def test_update_profile_trims_and_returns_public_profile(setup_auth):
+    service, repository = setup_auth
+    repository.users["NOWV-TEST1234"] = {
+        "nowv_id": "NOWV-TEST1234",
+        "username": "yahya_01",
+        "display_name": "Old Name",
+        "preferred_lang": "English",
+    }
+
+    result = service.update_profile(
+        user_id="NOWV-TEST1234",
+        display_name="  New Name  ",
+        preferred_lang="  French  ",
+    )
+
+    assert result == {
+        "username": "yahya_01",
+        "display_name": "New Name",
+        "preferred_lang": "French",
+    }
+
+
+def test_update_profile_rejects_invalid_values_without_mutation(setup_auth):
+    service, repository = setup_auth
+    repository.users["NOWV-TEST1234"] = {
+        "nowv_id": "NOWV-TEST1234",
+        "username": "yahya_01",
+        "display_name": "Original",
+        "preferred_lang": "English",
+    }
+
+    with pytest.raises(InvalidRegistrationError):
+        service.update_profile(
+            user_id="NOWV-TEST1234",
+            display_name="  ",
+            preferred_lang="French",
+        )
+
+    with pytest.raises(InvalidRegistrationError):
+        service.update_profile(
+            user_id="NOWV-TEST1234",
+            display_name="Updated",
+            preferred_lang="  ",
+        )
+
+    assert repository.users["NOWV-TEST1234"]["display_name"] == "Original"
+    assert repository.users["NOWV-TEST1234"]["preferred_lang"] == "English"
+
+
+def test_update_profile_rejects_unknown_user(setup_auth):
+    service, _ = setup_auth
+
+    with pytest.raises(InvalidCredentialsError):
+        service.update_profile(
+            user_id="NOWV-MISSING",
+            display_name="New Name",
+            preferred_lang="French",
+        )
+
+
 def test_register_creates_user_without_exposing_password_hash(setup_auth):
     service, repository = setup_auth
 
     user = service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
@@ -140,6 +213,7 @@ def test_duplicate_username_is_rejected(setup_auth):
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
@@ -148,6 +222,7 @@ def test_duplicate_username_is_rejected(setup_auth):
     with pytest.raises(UsernameUnavailableError):
         service.register(
             username="yahya_01",
+            email="yahya@example.com",
             display_name="Another User",
             preferred_lang="English",
             password="AnotherPassword123!",
@@ -160,6 +235,7 @@ def test_invalid_username_is_rejected(setup_auth):
     with pytest.raises(InvalidRegistrationError):
         service.register(
             username="01invalid",
+            email="yahya@example.com",
             display_name="Yahya",
             preferred_lang="English",
             password="StrongPassword123!",
@@ -167,14 +243,17 @@ def test_invalid_username_is_rejected(setup_auth):
 
 
 def test_login_by_username(setup_auth):
-    service, _ = setup_auth
+    service, repository = setup_auth
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
     )
+
+    repository.users["NOWV-TEST1234"]["email_verified_at"] = "2026-11-24T00:00:00+00:00"
 
     user = service.login(
         identifier="YAHYA_01",
@@ -209,6 +288,7 @@ def test_wrong_password_is_rejected_and_recorded(setup_auth):
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
@@ -262,6 +342,7 @@ def test_locked_account_is_rejected(setup_auth):
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
@@ -289,6 +370,7 @@ def test_login_rechecks_lockout_before_password_verification(
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
@@ -326,10 +408,13 @@ def test_successful_login_resets_failed_attempts(setup_auth):
 
     service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",
     )
+
+    repository.users["NOWV-TEST1234"]["email_verified_at"] = "2026-11-24T00:00:00+00:00"
 
     with pytest.raises(InvalidCredentialsError):
         service.login(
@@ -387,6 +472,7 @@ def test_password_hash_is_never_returned(setup_auth):
 
     user = service.register(
         username="yahya_01",
+        email="yahya@example.com",
         display_name="Yahya",
         preferred_lang="English",
         password="StrongPassword123!",

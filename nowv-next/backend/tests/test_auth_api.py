@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.api.dependencies import (
     get_auth_service,
+    get_email_verification_service,
     get_current_session,
     get_session_service,
     get_rate_limit_service,
@@ -30,8 +31,15 @@ class FakeRepository:
             u.get("username") == username for u in self.users.values()
         )
 
+    def email_exists(self, email):
+        return any(
+            u.get("email", "").lower() == email.lower()
+            for u in self.users.values()
+        )
+
     def create_user(self, **kwargs):
         user = {"nowv_id": "NOWV-API1234", **kwargs}
+        user.setdefault("email_verified_at", None)
         self.users[user["nowv_id"]] = user
         return user
 
@@ -44,6 +52,8 @@ class FakeRepository:
                 return user
             if user.get("username") == identifier:
                 return user
+            if user.get("email", "").lower() == identifier.lower():
+                return user
         return None
 
     def update_password_hash(self, **kwargs):
@@ -51,6 +61,10 @@ class FakeRepository:
 
     def claim_username(self, *, user_id, username):
         self.users[user_id]["username"] = username
+
+    def update_profile(self, *, user_id, display_name, preferred_lang):
+        self.users[user_id]["display_name"] = display_name
+        self.users[user_id]["preferred_lang"] = preferred_lang
 
     def is_login_locked(self, key):
         return False
@@ -132,6 +146,23 @@ class FakeSessions:
         return 2
 
 
+class FakeVerificationService:
+    def __init__(self):
+        self.sent_to = []
+        self.resent = []
+        self.verified_tokens = []
+
+    def send_for_user(self, user):
+        self.sent_to.append(user["email"])
+
+    def resend(self, email):
+        self.resent.append(email)
+
+    def verify(self, token):
+        self.verified_tokens.append(token)
+        return "NOWV-API1234"
+
+
 class FakeRateLimiter:
     def __init__(self):
         self.blocked_scopes = set()
@@ -149,7 +180,25 @@ class FakeRateLimiter:
                 retry_after_seconds=37,
                 reset_at=None,
             )
+        return RateLimitDecision(
+            allowed=True,
+            remaining=10,
+            retry_after_seconds=0,
+            reset_at=None,
+        )
 
+    def check_subject(self, *, scope, subject):
+        self.calls.append({
+            "scope": scope,
+            "subject": subject,
+        })
+        if scope in self.blocked_scopes:
+            return RateLimitDecision(
+                allowed=False,
+                remaining=0,
+                retry_after_seconds=37,
+                reset_at=None,
+            )
         return RateLimitDecision(
             allowed=True,
             remaining=10,
@@ -164,6 +213,11 @@ def client():
     sessions = FakeSessions()
     rate_limiter = FakeRateLimiter()
     auth = AuthService(repository)
+    verification = FakeVerificationService()
+    repository.verification = verification
+    app.dependency_overrides[get_email_verification_service] = (
+        lambda: verification
+    )
 
     app.dependency_overrides[get_auth_service] = lambda: auth
     app.dependency_overrides[get_session_service] = lambda: sessions
@@ -179,13 +233,14 @@ def client():
     app.dependency_overrides.clear()
 
 
-def test_register_creates_account_and_http_only_cookie(client):
-    test_client, _, _, _ = client
+def test_register_creates_account_and_sends_verification_email(client):
+    test_client, repository, _, _ = client
 
     response = test_client.post(
         "/api/v1/auth/register",
         json={
             "username": "yahya_api",
+            "email": "yahya_api@example.com",
             "display_name": "Yahya",
             "preferred_lang": "English",
             "password": "StrongPassword123!",
@@ -193,25 +248,29 @@ def test_register_creates_account_and_http_only_cookie(client):
     )
 
     assert response.status_code == 201
-    assert response.json()["user"]["username"] == "yahya_api"
+    assert response.json()["email"] == "yahya_api@example.com"
+    assert "verification link" in response.json()["message"].lower()
+    assert "set-cookie" not in response.headers
+    assert repository.users["NOWV-API1234"]["email"] == "yahya_api@example.com"
+    assert repository.verification.sent_to == ["yahya_api@example.com"]
 
-    cookie = response.headers["set-cookie"].lower()
-    assert "httponly" in cookie
-    assert "samesite=lax" in cookie
-    assert settings.session_cookie_name in cookie
 
-
-def test_login_accepts_username(client):
-    test_client, _, _, _ = client
+def test_login_accepts_username_after_email_verification(client):
+    test_client, repository, _, _ = client
 
     test_client.post(
         "/api/v1/auth/register",
         json={
             "username": "yahya_api",
+            "email": "yahya_api@example.com",
             "display_name": "Yahya",
             "preferred_lang": "English",
             "password": "StrongPassword123!",
         },
+    )
+
+    repository.users["NOWV-API1234"]["email_verified_at"] = (
+        datetime.now(timezone.utc).isoformat()
     )
 
     response = test_client.post(
@@ -249,6 +308,66 @@ def test_current_user_returns_authenticated_account(client):
     assert "password_hash" not in response.json()["user"]
 
 
+def test_update_profile_updates_authenticated_user(client):
+    test_client, repository, _, _ = client
+    repository.users["NOWV-API1234"] = {
+        "nowv_id": "NOWV-API1234",
+        "username": "yahya_api",
+        "display_name": "Old Name",
+        "preferred_lang": "English",
+        "password_hash": "test-only-hash",
+    }
+    test_client.cookies.set(
+        settings.session_cookie_name,
+        "test-session-token",
+    )
+
+    response = test_client.patch(
+        "/api/v1/auth/profile",
+        json={
+            "display_name": "New Name",
+            "preferred_lang": "French",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["user"] == {
+        "username": "yahya_api",
+        "display_name": "New Name",
+        "preferred_lang": "French",
+    }
+    assert repository.users["NOWV-API1234"]["username"] == "yahya_api"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"display_name": "A", "preferred_lang": "English"},
+        {"display_name": "Valid Name", "preferred_lang": "E"},
+        {"display_name": "  ", "preferred_lang": "English"},
+        {
+            "display_name": "Valid Name",
+            "preferred_lang": "English",
+            "username": "another_user",
+        },
+        {
+            "display_name": "Valid Name",
+            "preferred_lang": "English",
+            "user_id": "NOWV-OTHER",
+        },
+    ],
+)
+def test_update_profile_rejects_invalid_or_extra_fields(client, payload):
+    test_client, _, _, _ = client
+
+    response = test_client.patch(
+        "/api/v1/auth/profile",
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
 def test_logout_revokes_current_cookie_session(client):
     test_client, _, sessions, _ = client
 
@@ -280,6 +399,7 @@ def test_login_rejects_wrong_password(client):
         "/api/v1/auth/register",
         json={
             "username": "yahya_api",
+            "email": "yahya_api@example.com",
             "display_name": "Yahya",
             "preferred_lang": "English",
             "password": "StrongPassword123!",
@@ -420,6 +540,7 @@ def test_register_rate_limit_returns_429_and_retry_after(client):
         "/api/v1/auth/register",
         json={
             "username": "yahya_api",
+            "email": "yahya_api@example.com",
             "display_name": "Yahya",
             "preferred_lang": "English",
             "password": "StrongPassword123!",

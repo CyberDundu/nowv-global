@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from typing import Protocol
 
+from email_validator import EmailNotValidError, validate_email
+
 from app.core.security import (
     hash_password,
     password_hash_needs_upgrade,
@@ -49,13 +51,23 @@ class UsernameUnavailableError(AuthError):
     pass
 
 
+class EmailUnavailableError(AuthError):
+    pass
+
+
+class EmailNotVerifiedError(AuthError):
+    pass
+
+
 class AuthRepository(Protocol):
     def get_user_by_identifier(self, identifier: str) -> dict | None: ...
     def get_user_by_id(self, user_id: str) -> dict | None: ...
     def username_exists(self, username: str) -> bool: ...
+    def email_exists(self, email: str) -> bool: ...
     def create_user(self, **kwargs) -> dict: ...
     def update_password_hash(self, **kwargs) -> None: ...
     def claim_username(self, **kwargs) -> None: ...
+    def update_profile(self, **kwargs) -> None: ...
     def is_login_locked(self, attempt_key: str) -> bool: ...
     def record_failed_login(self, attempt_key: str) -> None: ...
     def reset_login_attempts(self, attempt_key: str) -> None: ...
@@ -87,12 +99,27 @@ class AuthService:
         }
 
     @staticmethod
+    def _normalize_email(email: str) -> str:
+        if not isinstance(email, str):
+            raise InvalidRegistrationError("Enter a valid email address.")
+        try:
+            result = validate_email(
+                email.strip(),
+                check_deliverability=False,
+            )
+        except EmailNotValidError:
+            raise InvalidRegistrationError(
+                "Enter a valid email address."
+            ) from None
+        return result.normalized.lower()
+
+    @staticmethod
     def _normalize_identifier(identifier: str) -> str:
         if not isinstance(identifier, str):
             raise InvalidCredentialsError
 
         value = identifier.strip()
-        if not value or len(value) > 40:
+        if not value or len(value) > 254:
             raise InvalidCredentialsError
 
         if value.upper().startswith("NOWV-"):
@@ -100,6 +127,12 @@ class AuthService:
             if not NOWV_ID_PATTERN.fullmatch(value):
                 raise InvalidCredentialsError
             return value
+
+        if "@" in value:
+            try:
+                return AuthService._normalize_email(value)
+            except InvalidRegistrationError:
+                raise InvalidCredentialsError from None
 
         value = value.lower()
         if not USERNAME_PATTERN.fullmatch(value):
@@ -113,20 +146,23 @@ class AuthService:
             source = user["nowv_id"].strip().upper()
         elif identifier.startswith("NOWV-"):
             source = identifier
+        elif "@" in identifier:
+            source = "email:" + identifier
         else:
             source = "username:" + identifier
-
         return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
     def register(
         self,
         *,
         username: str,
+        email: str,
         display_name: str,
         preferred_lang: str,
         password: str,
     ) -> AuthResult:
         username = username.strip().lower() if isinstance(username, str) else ""
+        email = self._normalize_email(email)
         display_name = (
             display_name.strip() if isinstance(display_name, str) else ""
         )
@@ -147,19 +183,26 @@ class AuthService:
 
         if self.repository.username_exists(username):
             raise UsernameUnavailableError
+        if self.repository.email_exists(email):
+            raise EmailUnavailableError
 
         try:
             user = self.repository.create_user(
                 username=username,
+                email=email,
                 display_name=display_name,
                 preferred_lang=preferred_lang,
                 password_hash=hash_password(password),
             )
         except Exception as exc:
-            from app.repositories.supabase_auth import UsernameTakenError
-
+            from app.repositories.supabase_auth import (
+                EmailTakenError,
+                UsernameTakenError,
+            )
             if isinstance(exc, UsernameTakenError):
                 raise UsernameUnavailableError from None
+            if isinstance(exc, EmailTakenError):
+                raise EmailUnavailableError from None
             raise
 
         return AuthResult(
@@ -251,6 +294,11 @@ class AuthService:
             if not valid:
                 raise InvalidCredentialsError
 
+
+            # Legacy accounts without an email remain compatible.
+            if user.get("email") and not user.get("email_verified_at"):
+                raise EmailNotVerifiedError
+
             if password_hash_needs_upgrade(stored_hash):
                 self.repository.update_password_hash(
                     user_id=user["nowv_id"],
@@ -268,6 +316,46 @@ class AuthService:
                     self.repository.release_login_attempt(reservation_id)
                 except Exception as exc:
                     raise LoginAdmissionUnavailableError from exc
+
+    def update_profile(
+        self,
+        *,
+        user_id: str,
+        display_name: str,
+        preferred_lang: str,
+    ) -> dict:
+        display_name = (
+            display_name.strip() if isinstance(display_name, str) else ""
+        )
+        preferred_lang = (
+            preferred_lang.strip()
+            if isinstance(preferred_lang, str)
+            else ""
+        )
+
+        if not 2 <= len(display_name) <= 40:
+            raise InvalidRegistrationError("Invalid display name.")
+        if not 2 <= len(preferred_lang) <= 30:
+            raise InvalidRegistrationError("Invalid preferred language.")
+
+        if self.repository.get_user_by_id(user_id) is None:
+            raise InvalidCredentialsError
+
+        self.repository.update_profile(
+            user_id=user_id,
+            display_name=display_name,
+            preferred_lang=preferred_lang,
+        )
+
+        updated = self.repository.get_user_by_id(user_id)
+        if (
+            updated is None
+            or updated.get("display_name") != display_name
+            or updated.get("preferred_lang") != preferred_lang
+        ):
+            raise RuntimeError("Profile update was not confirmed.")
+
+        return self.public_user(updated)
 
     def claim_username(self, *, user_id: str, username: str) -> dict:
         username = username.strip().lower() if isinstance(username, str) else ""

@@ -29,7 +29,7 @@ export NOWV_RATE_LIMIT_HMAC_SECRET="local-integration-rate-limit-secret-2026"
 export NOWV_ENVIRONMENT=test
 export NOWV_SUPABASE_URL="$API_URL"
 export NOWV_SUPABASE_SERVICE_KEY="$SERVICE_ROLE_KEY"
-export NOWV_TRUSTED_ORIGINS="$(.venv/bin/python -c 'import json; print(json.dumps(["http" + "://" + "localhost:3000"]))')"
+export NOWV_TRUSTED_ORIGINS="$(.venv/bin/python -c 'import json; print(json.dumps(["http" + "://" + "localhost:3000", "http" + "://" + "localhost:5173"]))')"
 export NOWV_SESSION_COOKIE_SECURE=false
 export NOWV_TEST_DATABASE_URL="$DB_URL"
 export NOWV_TEST_PSQL_BIN="$PSQL"
@@ -47,4 +47,5 @@ print("Local API and database targets verified.")
 PY
 
 exec .venv/bin/python -m pytest -v \
-    tests/integration/test_auth_supabase_e2e.py
+    tests/integration/test_auth_supabase_e2e.py \
+    tests/integration/test_messaging_supabase_e2e.py

@@ -1,5 +1,5 @@
-from functools import lru_cache
 from datetime import timedelta
+from functools import lru_cache
 
 from fastapi import Depends, HTTPException, Request
 
@@ -51,6 +51,50 @@ def get_session_service() -> SessionService:
     )
 
 
+def get_email_verification_service():
+    if not settings.email_delivery_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Email verification is not configured.",
+        )
+
+    try:
+        from app.services.email_delivery import EmailDeliveryService
+        from app.services.email_verification import EmailVerificationService
+
+        repository = SupabaseAuthRepository(get_supabase_client())
+        delivery = EmailDeliveryService(settings)
+
+        return EmailVerificationService(repository, delivery)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Email verification service is unavailable.",
+        ) from exc
+
+
+
+def get_messaging_service():
+    try:
+        from app.repositories.supabase_messaging import (
+            SupabaseMessagingRepository,
+        )
+        from app.services.messaging import MessagingService
+        from app.services.gemini_service import GeminiTranslationService
+
+        repository = SupabaseMessagingRepository(get_supabase_client())
+        translator = GeminiTranslationService(settings)
+        return MessagingService(
+            repository,
+            translation_service=translator,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Messaging service is not configured.",
+        ) from exc
+
+
 def require_trusted_origin(request: Request) -> None:
     origin = request.headers.get("origin")
 
@@ -65,14 +109,21 @@ def get_current_session(request: Request):
     from app.services.sessions import SessionRecord
 
     token = request.cookies.get(settings.session_cookie_name)
+
     if not token:
-        raise HTTPException(status_code=401, detail="Authentication required.")
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required.",
+        )
 
     service = get_session_service()
     session = service.authenticate_session(token)
 
     if not isinstance(session, SessionRecord):
-        raise HTTPException(status_code=401, detail="Session expired or invalid.")
+        raise HTTPException(
+            status_code=401,
+            detail="Session expired or invalid.",
+        )
 
     return session
 
@@ -81,6 +132,7 @@ def get_rate_limit_service():
     from app.services.rate_limits import RateLimitService
 
     secret = settings.rate_limit_hmac_secret
+
     if secret is None:
         raise HTTPException(
             status_code=503,
@@ -89,6 +141,7 @@ def get_rate_limit_service():
 
     try:
         repository = SupabaseAuthRepository(get_supabase_client())
+
         return RateLimitService(
             repository,
             secret=secret.get_secret_value(),
@@ -144,3 +197,17 @@ def require_register_rate_limit(
     service=Depends(get_rate_limit_service),
 ) -> None:
     _enforce_rate_limit(request, service, "auth_register")
+
+
+def require_resend_verification_rate_limit(
+    request: Request,
+    service=Depends(get_rate_limit_service),
+) -> None:
+    _enforce_rate_limit(request, service, "auth_resend_verification")
+
+
+def require_verify_email_rate_limit(
+    request: Request,
+    service=Depends(get_rate_limit_service),
+) -> None:
+    _enforce_rate_limit(request, service, "auth_verify_email")

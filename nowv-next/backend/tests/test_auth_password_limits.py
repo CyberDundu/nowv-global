@@ -7,6 +7,7 @@ from app.api.schemas import LoginRequest, RegisterRequest
 def registration_data(password):
     return {
         "username": "yahya_01",
+        "email": "yahya_01@example.com",
         "display_name": "Yahya",
         "preferred_lang": "English",
         "password": password,

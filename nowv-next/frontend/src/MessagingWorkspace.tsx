@@ -1,0 +1,2020 @@
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+
+type CurrentUser = {
+  username: string | null
+  display_name: string
+  preferred_lang: string
+}
+
+type UserProfile = {
+  is_online?: boolean
+  nowv_id: string
+  username: string | null
+  display_name: string
+  preferred_lang: string
+}
+
+type Conversation = {
+  unread_count?: number
+  conversation_id: string
+  created_at: string
+  updated_at: string
+  other_user: UserProfile
+}
+
+type ChatMessage = {
+  message_id: string
+  conversation_id: string
+  sender_id: string
+  body: string
+  created_at: string
+  message_type?: 'text' | 'voice' | 'attachment'
+  attachment_mime_type?: string | null
+  attachment_filename?: string | null
+  attachment_size_bytes?: number | null
+  attachment_kind?: 'photo' | 'video' | 'document' | null
+  attachment_caption?: string | null
+  audio_duration_ms?: number | null
+  transcription?: string | null
+  transcription_language?: string | null
+  translated_text?: string | null
+  source_language?: string | null
+  target_language?: string | null
+  translated_audio_available?: boolean
+  upload_status?: 'uploading' | 'failed'
+  local_audio_url?: string
+}
+
+type PendingVoiceUpload = {
+  blob: Blob
+  durationMs: number
+  mimeType: string
+  conversationId: string
+  sourceLanguage: string
+  localAudioUrl: string
+  message: ChatMessage
+}
+
+const SUPPORTED_LANGUAGES = [
+  'Hausa',
+  'English',
+  'Yoruba',
+  'Igbo',
+  'Mandarin Chinese',
+  'Nigerian Pidgin',
+  'Fulfulde',
+  'Kanuri',
+  'French',
+  'Arabic',
+  'Swahili',
+  'Spanish',
+] as const
+
+type IncomingMessage = ChatMessage & {
+  sender_display_name: string
+}
+
+type View = 'chats' | 'people' | 'profile'
+
+function formatDuration(milliseconds?: number | null): string {
+  const seconds = Math.floor(Math.max(0, milliseconds ?? 0) / 1000)
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
+}
+
+function formatFileSize(bytes?: number | null): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return ''
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function apiError(data: unknown, fallback: string): string {
+  if (data && typeof data === 'object' && 'detail' in data) {
+    const detail = (data as { detail: unknown }).detail
+    if (typeof detail === 'string') return detail
+    if (Array.isArray(detail)) {
+      return detail
+        .map((item) =>
+          item && typeof item === 'object' && 'msg' in item
+            ? String(item.msg)
+            : 'Please check your information.'
+        )
+        .join(' ')
+    }
+  }
+  return fallback
+}
+
+async function apiRequest<T>(
+  path: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const headers = new Headers(init.headers)
+
+  if (
+    init.body &&
+    !headers.has('Content-Type') &&
+    !(init.body instanceof FormData)
+  ) {
+    headers.set('Content-Type', 'application/json')
+  }
+
+  const response = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'include',
+  })
+
+  if (response.status === 204) return undefined as T
+  const data: unknown = await response.json().catch(() => null)
+
+  if (!response.ok) {
+    throw new Error(apiError(data, 'Something went wrong. Please try again.'))
+  }
+
+  return data as T
+}
+
+function initials(name: string): string {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part.charAt(0).toUpperCase())
+    .join('')
+}
+
+function formatTime(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+
+  return new Intl.DateTimeFormat(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date)
+}
+
+function NowVSymbol({ small = false }: { small?: boolean }) {
+  return (
+    <img
+      src="/nowv-symbol.jpeg"
+      alt="NowV"
+      className={small ? 'h-9 w-9 object-contain' : 'h-11 w-11 object-contain'}
+    />
+  )
+}
+
+function MessagingWorkspace({
+  currentUser,
+  onLogout,
+  isSubmitting,
+  workspaceMessage,
+  onUpdateCurrentUser,
+}: {
+  currentUser: CurrentUser
+  onLogout: () => void
+  isSubmitting: boolean
+  workspaceMessage: string
+  onUpdateCurrentUser: (user: CurrentUser) => void
+}) {
+  const [view, setView] = useState<View>('chats')
+  const [conversations, setConversations] = useState<Conversation[]>([])
+  const [selectedConversation, setSelectedConversation] =
+    useState<Conversation | null>(null)
+  const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<UserProfile[]>([])
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [conversationLoading, setConversationLoading] = useState(true)
+  const [messagesLoading, setMessagesLoading] = useState(false)
+  const [creatingConversation, setCreatingConversation] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [isRecording, setIsRecording] = useState(false)
+  const [voiceSending, setVoiceSending] = useState(false)
+  const [attachmentSending, setAttachmentSending] = useState(false)
+  const [selectedAttachment, setSelectedAttachment] = useState<File | null>(null)
+  const [attachmentCaption, setAttachmentCaption] = useState('')
+  const [attachmentPreviewUrls, setAttachmentPreviewUrls] = useState<Record<string, string>>({})
+  const [draft, setDraft] = useState('')
+  const [error, setError] = useState('')
+  const [profileDisplayName, setProfileDisplayName] = useState(currentUser.display_name)
+  const [profilePreferredLang, setProfilePreferredLang] = useState(currentUser.preferred_lang)
+  const [profileSaving, setProfileSaving] = useState(false)
+  const [profileError, setProfileError] = useState('')
+  const [profileMessage, setProfileMessage] = useState('')
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false)
+  const [notificationPermission, setNotificationPermission] = useState<
+    'default' | 'granted' | 'denied' | 'unsupported'
+  >('default')
+  const incomingCursorRef = useRef<{
+    createdAt: string
+    messageId: string
+  } | null>(null)
+  const incomingWatcherInFlightRef = useRef(false)
+  const lastReadMessageIdRef = useRef<string | null>(null)
+  const [searchError, setSearchError] = useState('')
+  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const audioChunksRef = useRef<Blob[]>([])
+  const attachmentInputRef = useRef<HTMLInputElement>(null)
+  const attachmentPreviewUrlsRef = useRef<Record<string, string>>({})
+  const attachmentPreviewLoadingRef = useRef(new Set<string>())
+  const voiceStreamRef = useRef<MediaStream | null>(null)
+  const recordingStartedAtRef = useRef<number>(0)
+  const recordingLimitRef = useRef<number | null>(null)
+  const pendingVoiceUploadsRef = useRef(new Map<string, PendingVoiceUpload>())
+  const translatedTextAudioRef = useRef<HTMLAudioElement | null>(null)
+
+  const selectedConversationId =
+    selectedConversation?.conversation_id ?? null
+
+  // Release microphone and attachment preview resources on unmount.
+  useEffect(() => {
+    const previewLoadingIds = attachmentPreviewLoadingRef.current
+    const pendingVoiceUploads = pendingVoiceUploadsRef.current
+    return () => {
+      if (recordingLimitRef.current !== null) {
+        window.clearTimeout(recordingLimitRef.current)
+      }
+      const recorder = mediaRecorderRef.current
+      if (recorder) {
+        recorder.onstop = null
+        recorder.onstart = null
+        recorder.ondataavailable = null
+        recorder.onerror = null
+        if (recorder.state !== 'inactive') recorder.stop()
+      }
+      voiceStreamRef.current?.getTracks().forEach((track) => track.stop())
+      Object.values(attachmentPreviewUrlsRef.current).forEach((url) => {
+        URL.revokeObjectURL(url)
+      })
+      attachmentPreviewUrlsRef.current = {}
+      previewLoadingIds.clear()
+      pendingVoiceUploads.forEach((pending) => {
+        URL.revokeObjectURL(pending.localAudioUrl)
+      })
+      pendingVoiceUploads.clear()
+
+      if ('speechSynthesis' in window) {
+        window.speechSynthesis.cancel()
+      }
+    }
+  }, [])
+
+  // Refresh unread counts and peer presence while the inbox is open.
+  useEffect(() => {
+    let active = true
+
+    async function refreshInboxStatus() {
+      try {
+        const data = await apiRequest<{ conversations: Conversation[] }>(
+          '/api/v1/messaging/conversations'
+        )
+        if (!active) return
+        setConversations(data.conversations)
+        setSelectedConversation((current) => {
+          if (!current) return current
+          return (
+            data.conversations.find(
+              (item) => item.conversation_id === current.conversation_id
+            ) ?? current
+          )
+        })
+      } catch {
+        // Keep the last successfully loaded inbox during temporary failures.
+      }
+    }
+
+    const interval = window.setInterval(() => {
+      void refreshInboxStatus()
+    }, 5000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [])
+
+  // Record authenticated presence; the server determines the user and timestamp.
+  useEffect(() => {
+    async function heartbeat() {
+      if (document.visibilityState !== 'visible') return
+      try {
+        await apiRequest<void>('/api/v1/messaging/presence', {
+          method: 'POST',
+        })
+      } catch {
+        // A missed heartbeat simply lets presence expire naturally.
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') void heartbeat()
+    }
+
+    void heartbeat()
+    const interval = window.setInterval(() => void heartbeat(), 30000)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [])
+
+  async function refreshConversations() {
+    const data = await apiRequest<{ conversations: Conversation[] }>(
+      '/api/v1/messaging/conversations'
+    )
+
+    setConversations(data.conversations)
+
+    setSelectedConversation((current) => {
+      if (!current) return null
+
+      return (
+        data.conversations.find(
+          (item) => item.conversation_id === current.conversation_id
+        ) ?? current
+      )
+    })
+  }
+
+  // Load the user's inbox when the workspace opens.
+  useEffect(() => {
+    let active = true
+
+    async function loadConversations() {
+      setConversationLoading(true)
+      setError('')
+
+      try {
+        const data = await apiRequest<{ conversations: Conversation[] }>(
+          '/api/v1/messaging/conversations'
+        )
+
+        if (!active) return
+
+        setConversations(data.conversations)
+        setSelectedConversation(null)
+      } catch (err) {
+        if (active) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load your conversations.'
+          )
+        }
+      } finally {
+        if (active) setConversationLoading(false)
+      }
+    }
+
+    void loadConversations()
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // Search users by username prefix.
+  useEffect(() => {
+    const query = searchQuery.trim()
+    const normalized = query.replace(/^@/, '')
+
+    if (normalized.length < 2) return
+
+    const controller = new AbortController()
+    const timeout = window.setTimeout(async () => {
+      setSearchLoading(true)
+      setSearchError('')
+
+      try {
+        const params = new URLSearchParams({ query, limit: '20' })
+        const data = await apiRequest<{ users: UserProfile[] }>(
+          `/api/v1/messaging/users?${params.toString()}`,
+          { signal: controller.signal }
+        )
+
+        setSearchResults(data.users)
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setSearchError(
+            err instanceof Error ? err.message : 'User search failed.'
+          )
+          setSearchResults([])
+        }
+      } finally {
+        if (!controller.signal.aborted) setSearchLoading(false)
+      }
+    }, 250)
+
+    return () => {
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [searchQuery])
+
+  // Watch incoming messages across every conversation, independent of the open chat.
+  useEffect(() => {
+    let active = true
+
+    async function pollIncomingMessages() {
+      if (!active || incomingWatcherInFlightRef.current) return
+      incomingWatcherInFlightRef.current = true
+
+      try {
+        const cursor = incomingCursorRef.current
+
+        // Establish a starting point without notifying for historical messages.
+        if (!cursor) {
+          const baseline = await apiRequest<{
+            server_time: string
+            messages: IncomingMessage[]
+          }>("/api/v1/messaging/incoming-messages")
+
+          if (!active) return
+
+          incomingCursorRef.current = {
+            createdAt: baseline.server_time,
+            messageId: "00000000-0000-0000-0000-000000000000",
+          }
+          return
+        }
+
+        const params = new URLSearchParams({
+          after_created_at: cursor.createdAt,
+          after_message_id: cursor.messageId,
+        })
+
+        const data = await apiRequest<{
+          server_time: string
+          messages: IncomingMessage[]
+        }>(`/api/v1/messaging/incoming-messages?${params.toString()}`)
+
+        if (!active || data.messages.length === 0) return
+
+        if (
+          notificationsEnabled &&
+          notificationPermission === "granted" &&
+          document.visibilityState === "hidden"
+        ) {
+          const latestIncoming = data.messages[data.messages.length - 1]
+
+          try {
+            new window.Notification(
+              latestIncoming.sender_display_name || "New message",
+              {
+                body: latestIncoming.body.slice(0, 160),
+                tag: `nowv-${latestIncoming.conversation_id}`,
+              }
+            )
+          } catch {
+            // Notification failures must not interrupt the global watcher.
+          }
+        }
+
+        const latestMessage = data.messages[data.messages.length - 1]
+        incomingCursorRef.current = {
+          createdAt: latestMessage.created_at,
+          messageId: latestMessage.message_id,
+        }
+      } catch {
+        // Keep the cursor unchanged so a later poll can retry.
+      } finally {
+        incomingWatcherInFlightRef.current = false
+      }
+    }
+
+    void pollIncomingMessages()
+
+    const interval = window.setInterval(() => {
+      void pollIncomingMessages()
+    }, 5000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [notificationsEnabled, notificationPermission])
+
+  // Load message history and periodically refresh the open conversation.
+  useEffect(() => {
+    if (!selectedConversationId) return
+
+    let active = true
+    let firstLoad = true
+
+    async function loadMessages() {
+      if (firstLoad) setMessagesLoading(true)
+
+      try {
+        const data = await apiRequest<{ messages: ChatMessage[] }>(
+          `/api/v1/messaging/conversations/${selectedConversationId}/messages`
+        )
+
+        if (active) {
+          setMessages(() => {
+            const serverMessageIds = new Set(
+              data.messages.map((message) => message.message_id)
+            )
+            const localPendingMessages = Array.from(
+              pendingVoiceUploadsRef.current.values()
+            )
+              .filter((pending) => pending.conversationId === selectedConversationId)
+              .map((pending) => pending.message)
+              .filter((message) => !serverMessageIds.has(message.message_id))
+
+            return [...data.messages, ...localPendingMessages]
+          })
+          setError('')
+
+          const newestMessageId =
+            data.messages.length > 0
+              ? data.messages[data.messages.length - 1].message_id
+              : ''
+
+          if (
+            firstLoad ||
+            lastReadMessageIdRef.current !== newestMessageId
+          ) {
+            await apiRequest<void>(
+              `/api/v1/messaging/conversations/${selectedConversationId}/read`,
+              { method: 'POST' }
+            )
+            lastReadMessageIdRef.current = newestMessageId
+            setConversations((current) =>
+              current.map((item) =>
+                item.conversation_id === selectedConversationId
+                  ? { ...item, unread_count: 0 }
+                  : item
+              )
+            )
+            setSelectedConversation((current) =>
+              current?.conversation_id === selectedConversationId
+                ? { ...current, unread_count: 0 }
+                : current
+            )
+          }
+        }
+      } catch (err) {
+        if (active && firstLoad) {
+          setError(
+            err instanceof Error ? err.message : 'Unable to load messages.'
+          )
+        }
+      } finally {
+        if (active && firstLoad) {
+          setMessagesLoading(false)
+          firstLoad = false
+        }
+      }
+    }
+
+    void loadMessages()
+
+    const interval = window.setInterval(() => {
+      void loadMessages()
+    }, 5000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [
+    selectedConversationId,
+    selectedConversation?.other_user.nowv_id,
+    selectedConversation?.other_user.display_name,
+  ])
+
+  // Keep the latest message visible.
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [messages])
+
+  // Fetch authenticated image/video previews without exposing storage paths.
+  useEffect(() => {
+    let active = true
+    const previewMessages = messages.filter(
+      (message) =>
+        message.message_type === 'attachment' &&
+        (message.attachment_kind === 'photo' || message.attachment_kind === 'video')
+    )
+
+    for (const message of previewMessages) {
+      const messageId = message.message_id
+      if (
+        attachmentPreviewUrlsRef.current[messageId] ||
+        attachmentPreviewLoadingRef.current.has(messageId)
+      ) continue
+
+      attachmentPreviewLoadingRef.current.add(messageId)
+      void (async () => {
+        try {
+          const response = await fetch(
+            `/api/v1/messaging/conversations/${message.conversation_id}/messages/${messageId}/attachment`,
+            { credentials: 'include' }
+          )
+          if (!response.ok) throw new Error('Preview unavailable.')
+          const blob = await response.blob()
+          const url = URL.createObjectURL(blob)
+          if (!active) {
+            URL.revokeObjectURL(url)
+            return
+          }
+          attachmentPreviewUrlsRef.current[messageId] = url
+          setAttachmentPreviewUrls((current) => ({ ...current, [messageId]: url }))
+        } catch {
+          // The download link remains available when a preview cannot load.
+        } finally {
+          attachmentPreviewLoadingRef.current.delete(messageId)
+        }
+      })()
+    }
+
+    return () => {
+      active = false
+    }
+  }, [messages])
+
+  async function startConversation(user: UserProfile) {
+    setCreatingConversation(true)
+    setError('')
+
+    try {
+      const data = await apiRequest<{ conversation: Conversation }>(
+        '/api/v1/messaging/conversations',
+        {
+          method: 'POST',
+          body: JSON.stringify({ other_user_id: user.nowv_id }),
+        }
+      )
+
+      setMessages([])
+      setSelectedConversation(data.conversation)
+      setSearchQuery('')
+      setSearchResults([])
+      setView('chats')
+      await refreshConversations()
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start this conversation.'
+      )
+    } finally {
+      setCreatingConversation(false)
+    }
+  }
+
+  async function saveProfile(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (profileSaving) return
+
+    setProfileSaving(true)
+    setProfileError('')
+    setProfileMessage('')
+
+    try {
+      const data = await apiRequest<{ user: CurrentUser }>(
+        '/api/v1/auth/profile',
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            display_name: profileDisplayName,
+            preferred_lang: profilePreferredLang,
+          }),
+        }
+      )
+
+      onUpdateCurrentUser(data.user)
+      setProfileDisplayName(data.user.display_name)
+      setProfilePreferredLang(data.user.preferred_lang)
+      setProfileMessage('Your profile has been updated.')
+    } catch (err) {
+      setProfileError(
+        err instanceof Error ? err.message : 'Unable to update your profile.'
+      )
+    } finally {
+      setProfileSaving(false)
+    }
+  }
+
+  async function sendMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    const body = draft.trim()
+    if (!body || !selectedConversation || sending) return
+
+    setSending(true)
+    setError('')
+
+    try {
+      const data = await apiRequest<{ message: ChatMessage }>(
+        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            body,
+            source_language: currentUser.preferred_lang,
+          }),
+        }
+      )
+
+      setMessages((current) => {
+        if (current.some((item) => item.message_id === data.message.message_id)) {
+          return current
+        }
+        return [...current, data.message]
+      })
+
+      setDraft('')
+      await refreshConversations()
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to send your message.'
+      )
+    } finally {
+      setSending(false)
+    }
+  }
+
+  function selectAttachment(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file) return
+
+    if (file.size < 1 || file.size > 50 * 1024 * 1024) {
+      setError('Choose a file between 1 byte and 50 MB.')
+      return
+    }
+
+    setError('')
+    setSelectedAttachment(file)
+    setAttachmentCaption('')
+  }
+
+  async function sendAttachment() {
+    if (!selectedAttachment || !selectedConversation || attachmentSending) return
+
+    setAttachmentSending(true)
+    setError('')
+
+    try {
+      const form = new FormData()
+      form.append('attachment', selectedAttachment, selectedAttachment.name)
+      if (attachmentCaption.trim()) {
+        form.append('caption', attachmentCaption.trim())
+      }
+      form.append('source_language', currentUser.preferred_lang)
+
+      const data = await apiRequest<{ message: ChatMessage }>(
+        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/attachments`,
+        { method: 'POST', body: form }
+      )
+
+      setMessages((current) => {
+        if (current.some((item) => item.message_id === data.message.message_id)) {
+          return current
+        }
+        return [...current, data.message]
+      })
+      setSelectedAttachment(null)
+      setAttachmentCaption('')
+      await refreshConversations()
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to send attachment.'
+      )
+    } finally {
+      setAttachmentSending(false)
+    }
+  }
+
+  function stopVoiceRecording() {
+    const recorder = mediaRecorderRef.current
+    if (recorder && recorder.state === 'recording') {
+      recorder.stop()
+    }
+  }
+
+  function speakTranslation(message: ChatMessage) {
+    if (!message.translated_text?.trim()) return
+
+    if (message.message_id.startsWith('local-')) {
+      setError('Wait until this message has been sent before playing its translation.')
+      return
+    }
+
+    const audioUrl =
+      `/api/v1/messaging/conversations/${message.conversation_id}` +
+      `/messages/${message.message_id}/translated-text-audio`
+
+    const previousAudio = translatedTextAudioRef.current
+    if (previousAudio) {
+      previousAudio.pause()
+      previousAudio.currentTime = 0
+    }
+
+    setError('')
+
+    const audio = new Audio(audioUrl)
+    audio.preload = 'auto'
+    translatedTextAudioRef.current = audio
+
+    audio.onended = () => {
+      if (translatedTextAudioRef.current === audio) {
+        translatedTextAudioRef.current = null
+      }
+    }
+
+    audio.onerror = () => {
+      if (translatedTextAudioRef.current === audio) {
+        translatedTextAudioRef.current = null
+      }
+      setError('Unable to load translated audio. Please try again.')
+    }
+
+    void audio.play().catch(() => {
+      if (translatedTextAudioRef.current === audio) {
+        translatedTextAudioRef.current = null
+      }
+      setError('Unable to play translated audio. Please try again.')
+    })
+  }
+
+  async function uploadVoiceMessage(localMessageId: string) {
+    const pending = pendingVoiceUploadsRef.current.get(localMessageId)
+    if (!pending || voiceSending) return
+
+    pending.message = {
+      ...pending.message,
+      upload_status: 'uploading',
+    }
+
+    setMessages((current) =>
+      current.map((message) =>
+        message.message_id === localMessageId ? pending.message : message
+      )
+    )
+
+    setVoiceSending(true)
+    setError('')
+
+    try {
+      const extensions: Record<string, string> = {
+        'audio/webm': 'webm',
+        'audio/ogg': 'ogg',
+        'audio/mp4': 'mp4',
+        'audio/wav': 'wav',
+      }
+
+      const form = new FormData()
+      form.append(
+        'audio',
+        pending.blob,
+        `voice-note.${extensions[pending.mimeType]}`
+      )
+      form.append('duration_ms', String(pending.durationMs))
+      form.append('source_language', pending.sourceLanguage)
+
+      const data = await apiRequest<{ message: ChatMessage }>(
+        `/api/v1/messaging/conversations/${pending.conversationId}/voice`,
+        { method: 'POST', body: form }
+      )
+
+      pendingVoiceUploadsRef.current.delete(localMessageId)
+      URL.revokeObjectURL(pending.localAudioUrl)
+
+      setMessages((current) => {
+        if (selectedConversationId !== pending.conversationId) return current
+
+        const withoutPending = current.filter(
+          (message) => message.message_id !== localMessageId
+        )
+
+        if (
+          withoutPending.some(
+            (message) => message.message_id === data.message.message_id
+          )
+        ) {
+          return withoutPending
+        }
+
+        return [...withoutPending, data.message]
+      })
+
+      try {
+        await refreshConversations()
+      } catch {
+        // Inbox counts can refresh later.
+      }
+    } catch (err) {
+      const retained = pendingVoiceUploadsRef.current.get(localMessageId)
+
+      if (retained) {
+        retained.message = {
+          ...retained.message,
+          upload_status: 'failed',
+        }
+
+        setMessages((current) =>
+          current.map((message) =>
+            message.message_id === localMessageId ? retained.message : message
+          )
+        )
+      }
+
+      setError(
+        err instanceof Error ? err.message : 'Unable to send voice message.'
+      )
+    } finally {
+      setVoiceSending(false)
+    }
+  }
+
+  async function startVoiceRecording() {
+    if (!selectedConversation || isRecording || voiceSending) return
+
+    if (
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setError('Voice recording is not supported by this browser.')
+      return
+    }
+
+    setError('')
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      voiceStreamRef.current = stream
+
+      const supportedTypes = [
+        'audio/webm',
+        'audio/ogg',
+        'audio/mp4',
+        'audio/wav',
+      ]
+      const preferredType = supportedTypes.find((type) =>
+        MediaRecorder.isTypeSupported(type)
+      )
+
+      const recorder = preferredType
+        ? new MediaRecorder(stream, { mimeType: preferredType })
+        : new MediaRecorder(stream)
+
+      const mimeType = (recorder.mimeType || preferredType || '')
+        .split(';')[0]
+        .trim()
+
+      if (!supportedTypes.includes(mimeType)) {
+        stream.getTracks().forEach((track) => track.stop())
+        voiceStreamRef.current = null
+        throw new Error('Your browser does not support an accepted audio format.')
+      }
+
+      audioChunksRef.current = []
+      mediaRecorderRef.current = recorder
+
+      recorder.onstart = () => {
+        recordingStartedAtRef.current = Date.now()
+      }
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) audioChunksRef.current.push(event.data)
+      }
+
+      recorder.onerror = () => {
+        setError('Voice recording failed. Please try again.')
+        setIsRecording(false)
+        stream.getTracks().forEach((track) => track.stop())
+        voiceStreamRef.current = null
+      }
+
+      recorder.onstop = () => {
+        if (recordingLimitRef.current !== null) {
+          window.clearTimeout(recordingLimitRef.current)
+          recordingLimitRef.current = null
+        }
+
+        const duration = Math.max(
+          1,
+          Math.min(180000, Date.now() - recordingStartedAtRef.current)
+        )
+        const blob = new Blob(audioChunksRef.current, { type: mimeType })
+        audioChunksRef.current = []
+
+        stream.getTracks().forEach((track) => track.stop())
+        voiceStreamRef.current = null
+        setIsRecording(false)
+
+        if (blob.size === 0) {
+          setError('The voice recording was empty.')
+          return
+        }
+
+        const localMessageId =
+          `local-voice-${Date.now()}-${Math.random().toString(36).slice(2)}`
+        const localAudioUrl = URL.createObjectURL(blob)
+
+        const optimisticMessage: ChatMessage = {
+          message_id: localMessageId,
+          conversation_id: selectedConversation.conversation_id,
+          sender_id: '__nowv_local_pending__',
+          body: '',
+          created_at: new Date().toISOString(),
+          message_type: 'voice',
+          audio_duration_ms: duration,
+          source_language: currentUser.preferred_lang,
+          upload_status: 'uploading',
+          local_audio_url: localAudioUrl,
+        }
+
+        pendingVoiceUploadsRef.current.set(localMessageId, {
+          blob,
+          durationMs: duration,
+          mimeType,
+          conversationId: selectedConversation.conversation_id,
+          sourceLanguage: currentUser.preferred_lang,
+          localAudioUrl,
+          message: optimisticMessage,
+        })
+
+        setMessages((current) => [...current, optimisticMessage])
+        void uploadVoiceMessage(localMessageId)
+      }
+
+      recorder.start(250)
+      setIsRecording(true)
+
+      recordingLimitRef.current = window.setTimeout(() => {
+        if (recorder.state === 'recording') recorder.stop()
+      }, 180000)
+    } catch (err) {
+      voiceStreamRef.current?.getTracks().forEach((track) => track.stop())
+      voiceStreamRef.current = null
+      setIsRecording(false)
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to access your microphone.'
+      )
+    }
+  }
+
+  const showingSearch = searchQuery.trim().replace(/^@/, '').length >= 2
+
+  return (
+    <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] text-[#171717]">
+      {/* Main navigation */}
+      <aside className="hidden w-[76px] shrink-0 flex-col items-center bg-[#171717] py-6 sm:flex">
+        <NowVSymbol />
+        <div className="mt-12 flex flex-col gap-3">
+          <button
+            type="button"
+            onClick={() => setView('chats')}
+            aria-label="Chats"
+            title="Chats"
+            className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
+              view === 'chats'
+                ? 'bg-[#F47721] text-white'
+                : 'text-white/55 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            ▤
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('people')}
+            aria-label="Find people"
+            title="Find people"
+            className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
+              view === 'people'
+                ? 'bg-[#F47721] text-white'
+                : 'text-white/55 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            ♙
+          </button>
+          <button
+            type="button"
+            onClick={() => setView('profile')}
+            aria-label="Profile"
+            title="Profile"
+            className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
+              view === 'profile'
+                ? 'bg-[#F47721] text-white'
+                : 'text-white/55 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            ⚙
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={onLogout}
+          disabled={isSubmitting}
+          title="Sign out"
+          aria-label="Sign out"
+          className="mt-auto flex h-11 w-11 items-center justify-center rounded-xl text-xl text-white/55 transition hover:bg-white/10 hover:text-white disabled:opacity-40"
+        >
+          ↪
+        </button>
+      </aside>
+
+      {/* Conversation list and search */}
+      <section
+        className={`w-full shrink-0 flex-col border-r border-gray-200 bg-white md:flex md:w-[340px] lg:w-[370px] ${
+          selectedConversation ? 'hidden' : 'flex'
+        }`}
+      >
+        <header className="border-b border-gray-100 px-5 pb-5 pt-6">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3">
+              <div className="sm:hidden">
+                <NowVSymbol small />
+              </div>
+              <div>
+                <p className="text-lg font-bold tracking-tight">NowV</p>
+                <p className="text-xs text-gray-400">Your conversations</p>
+              </div>
+            </div>
+            <span className="h-2.5 w-2.5 rounded-full bg-[#269B58]" />
+          </div>
+
+          <div className="mt-6 flex items-center justify-between">
+            <h1 className="text-xl font-bold">
+              {view === 'people'
+                ? 'Find people'
+                : view === 'profile'
+                  ? 'Your profile'
+                  : 'Messages'}
+            </h1>
+            <button
+              type="button"
+              onClick={() => {
+                setView('people')
+                setSearchQuery('')
+              }}
+              className="rounded-lg bg-orange-50 px-3 py-2 text-xs font-semibold text-[#E76B19] transition hover:bg-orange-100"
+            >
+              + New chat
+            </button>
+          </div>
+
+          <label className="mt-4 flex items-center gap-2 rounded-xl bg-[#f5f5f4] px-3 py-3 focus-within:ring-2 focus-within:ring-[#F47721]/20">
+            <span className="text-gray-400">⌕</span>
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(event) => {
+                const value = event.target.value
+                setSearchQuery(value)
+                if (value.trim().replace(/^@/, '').length < 2) {
+                  setSearchResults([])
+                  setSearchError('')
+                  setSearchLoading(false)
+                }
+              }}
+              placeholder="Search by username"
+              maxLength={24}
+              className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-gray-400"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-xs text-gray-400 hover:text-gray-700"
+                aria-label="Clear search"
+              >
+                ✕
+              </button>
+            )}
+          </label>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {showingSearch ? (
+            <div className="p-3">
+              <p className="px-3 py-2 text-[11px] font-bold uppercase tracking-[0.16em] text-gray-400">
+                Search results
+              </p>
+              {searchLoading && (
+                <p className="px-3 py-5 text-sm text-gray-400">
+                  Searching NowV...
+                </p>
+              )}
+              {searchError && (
+                <p role="alert" className="px-3 py-3 text-sm text-red-600">
+                  {searchError}
+                </p>
+              )}
+              {!searchLoading && !searchError && searchResults.length === 0 && (
+                <p className="px-3 py-5 text-sm text-gray-400">
+                  No matching users found.
+                </p>
+              )}
+              {searchResults.map((user) => (
+                <button
+                  key={user.nowv_id}
+                  type="button"
+                  disabled={creatingConversation}
+                  onClick={() => void startConversation(user)}
+                  className="flex w-full items-center gap-3 rounded-xl p-3 text-left transition hover:bg-orange-50 disabled:opacity-50"
+                >
+                  <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#171717] text-sm font-bold text-white">
+                    {initials(user.display_name)}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-gray-900">
+                      {user.display_name}
+                    </p>
+                    <p className="mt-1 truncate text-xs text-gray-400">
+                      {user.username ? `@${user.username}` : user.nowv_id}
+                    </p>
+                  </div>
+                  <span className="text-lg text-[#F47721]">＋</span>
+                </button>
+              ))}
+              {creatingConversation && (
+                <p className="px-3 py-3 text-xs text-gray-400">
+                  Opening conversation...
+                </p>
+              )}
+            </div>
+          ) : view === 'profile' ? (
+            <div className="p-5">
+              <div className="flex items-center gap-3 rounded-2xl bg-[#f7f7f5] p-4">
+                <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#171717] font-bold text-white">
+                  {initials(currentUser.display_name)}
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-bold">
+                    {currentUser.display_name}
+                  </p>
+                  <p className="truncate text-xs text-gray-400">
+                    {currentUser.username
+                      ? `@${currentUser.username}`
+                      : 'NowV member'}
+                  </p>
+                </div>
+              </div>
+              <form onSubmit={saveProfile} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="profile-display-name"
+                    className="block text-xs font-semibold text-gray-500"
+                  >
+                    Display name
+                  </label>
+                  <input
+                    id="profile-display-name"
+                    type="text"
+                    minLength={2}
+                    maxLength={40}
+                    required
+                    value={profileDisplayName}
+                    onChange={(event) =>
+                      setProfileDisplayName(event.target.value)
+                    }
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#E76B19]"
+                  />
+                </div>
+
+                <div>
+                  <p className="text-xs text-gray-400">Username</p>
+                  <p className="mt-2 text-sm font-semibold">
+                    {currentUser.username
+                      ? `@${currentUser.username}`
+                      : 'Not set'}
+                  </p>
+                  <p className="mt-1 text-xs text-gray-400">
+                    Your username cannot be changed here.
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="profile-preferred-language"
+                    className="block text-xs font-semibold text-gray-500"
+                  >
+                    Preferred language
+                  </label>
+                  <select
+                    id="profile-preferred-language"
+                    required
+                    value={profilePreferredLang}
+                    onChange={(event) =>
+                      setProfilePreferredLang(event.target.value)
+                    }
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#E76B19]"
+                  >
+                    {!SUPPORTED_LANGUAGES.includes(
+                      profilePreferredLang as (typeof SUPPORTED_LANGUAGES)[number]
+                    ) && (
+                      <option value={profilePreferredLang}>
+                        {profilePreferredLang} (not supported for translation)
+                      </option>
+                    )}
+                    {SUPPORTED_LANGUAGES.map((language) => (
+                      <option key={language} value={language}>
+                        {language}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {profileError && (
+                  <p role="alert" className="text-sm text-red-600">
+                    {profileError}
+                  </p>
+                )}
+
+                {profileMessage && (
+                  <p role="status" className="text-sm text-green-700">
+                    {profileMessage}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={profileSaving}
+                  className="w-full rounded-xl bg-[#171717] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#333] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {profileSaving ? 'Saving...' : 'Save profile'}
+                </button>
+              </form>
+              <div className="mt-6 rounded-xl bg-gray-50 p-4">
+                <p className="text-sm font-semibold text-gray-800">
+                  Message notifications
+                </p>
+                <p className="mt-1 text-xs text-gray-500">
+                  {notificationPermission === 'unsupported'
+                    ? 'Browser notifications are not supported.'
+                    : notificationPermission === 'denied'
+                      ? 'Notifications are blocked in your browser settings.'
+                      : notificationsEnabled
+                        ? 'You will be notified about new messages while this tab is hidden.'
+                        : 'Enable notifications to receive alerts for new messages while this tab is hidden.'}
+                </p>
+                <button
+                  type="button"
+                  disabled={
+                    notificationPermission === 'unsupported' ||
+                    notificationPermission === 'denied'
+                  }
+                  onClick={async () => {
+                    if (notificationsEnabled) {
+                      setNotificationsEnabled(false)
+                      return
+                    }
+                    if (!('Notification' in window)) {
+                      setNotificationPermission('unsupported')
+                      return
+                    }
+                    try {
+                      const permission =
+                        await window.Notification.requestPermission()
+                      setNotificationPermission(permission)
+                      setNotificationsEnabled(permission === 'granted')
+                    } catch {
+                      setError('Unable to enable browser notifications.')
+                    }
+                  }}
+                  className="mt-3 rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 transition hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {notificationsEnabled
+                    ? 'Disable notifications'
+                    : 'Enable notifications'}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={onLogout}
+                disabled={isSubmitting}
+                className="mt-8 w-full rounded-xl border border-gray-200 px-4 py-3 text-sm font-semibold text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Sign out
+              </button>
+            </div>
+          ) : (
+            <div className="p-3">
+              <p className="px-3 py-2 text-[11px] font-bold uppercase tracking-[0.16em] text-gray-400">
+                Recent conversations
+              </p>
+              {conversationLoading && (
+                <p className="px-3 py-5 text-sm text-gray-400">
+                  Loading your conversations...
+                </p>
+              )}
+              {!conversationLoading && conversations.length === 0 && (
+                <div className="px-3 py-8">
+                  <p className="text-sm font-semibold text-gray-700">
+                    No conversations yet
+                  </p>
+                  <p className="mt-2 text-xs leading-5 text-gray-400">
+                    Search for someone by username and start your first
+                    conversation.
+                  </p>
+                </div>
+              )}
+              {conversations.map((conversation) => {
+                const selected =
+                  conversation.conversation_id === selectedConversationId
+
+                return (
+                  <button
+                    key={conversation.conversation_id}
+                    type="button"
+                    onClick={() => {
+                      setMessages([])
+                      setSelectedConversation(conversation)
+                      setView('chats')
+                    }}
+                    className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${
+                      selected
+                        ? 'bg-orange-50'
+                        : 'hover:bg-gray-50'
+                    }`}
+                  >
+                    <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#eaeae7] text-sm font-bold text-gray-700">
+                      {initials(conversation.other_user.display_name)}
+                      {conversation.other_user.is_online && (
+                        <span
+                          className="absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white bg-green-500"
+                          title="Online"
+                        />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-semibold text-gray-900">
+                        {conversation.other_user.display_name}
+                      </p>
+                      <p className="mt-1 truncate text-xs text-gray-400">
+                        {conversation.other_user.username
+                          ? `@${conversation.other_user.username}`
+                          : 'NowV member'}
+                      </p>
+                      {(conversation.unread_count ?? 0) > 0 && (
+                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#F47721] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          {conversation.unread_count}
+                        </span>
+                      )}
+                    </div>
+                    {selected && (
+                      <span className="h-2 w-2 rounded-full bg-[#F47721]" />
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        <footer className="border-t border-gray-100 p-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#171717] text-xs font-bold text-white">
+              {initials(currentUser.display_name)}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold">
+                {currentUser.display_name}
+              </p>
+              <p className="truncate text-[11px] text-gray-400">
+                {currentUser.username
+                  ? `@${currentUser.username}`
+                  : 'NowV member'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onLogout}
+              disabled={isSubmitting}
+              className="text-xs font-semibold text-gray-400 hover:text-[#E76B19] disabled:opacity-50 sm:hidden"
+            >
+              Sign out
+            </button>
+          </div>
+        </footer>
+      </section>
+
+      {/* Active conversation */}
+      <section
+        className={`min-w-0 flex-1 flex-col ${
+          selectedConversation ? 'flex' : 'hidden md:flex'
+        }`}
+      >
+        {workspaceMessage && (
+          <div
+            role="alert"
+            className="border-b border-orange-200 bg-orange-50 px-5 py-3 text-sm text-orange-800"
+          >
+            {workspaceMessage}
+          </div>
+        )}
+
+        {error && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-red-100 bg-red-50 px-5 py-3 text-sm text-red-700"
+          >
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={() => setError('')}
+              aria-label="Dismiss error"
+              className="font-semibold"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {view === 'profile' ? (
+          <div className="flex flex-1 items-center justify-center p-8 text-center">
+            <div className="max-w-sm">
+              <NowVSymbol />
+              <h2 className="mt-5 text-2xl font-bold">Your NowV profile</h2>
+              <p className="mt-2 text-sm leading-6 text-gray-500">
+                Your account is ready. Your conversations and contacts are
+                protected by your signed-in session.
+              </p>
+            </div>
+          </div>
+        ) : selectedConversation ? (
+          <>
+            <header className="flex h-[76px] shrink-0 items-center gap-3 border-b border-gray-200 bg-white px-4 sm:px-7">
+              <button
+                type="button"
+                onClick={() => setSelectedConversation(null)}
+                aria-label="Back to conversations"
+                className="mr-1 rounded-lg px-2 py-2 text-lg text-gray-500 hover:bg-gray-100 md:hidden"
+              >
+                ‹
+              </button>
+              <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#171717] text-sm font-bold text-white">
+                {initials(selectedConversation.other_user.display_name)}
+                {selectedConversation.other_user.is_online && (
+                  <span
+                    className="absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white bg-green-500"
+                    title="Online"
+                  />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-sm font-bold text-gray-900">
+                  {selectedConversation.other_user.display_name}
+                </h2>
+                <p className="mt-0.5 truncate text-xs text-gray-400">
+                  {selectedConversation.other_user.username
+                    ? `@${selectedConversation.other_user.username}`
+                    : selectedConversation.other_user.nowv_id}
+                  {' · '}
+                  {selectedConversation.other_user.is_online ? 'Online' : 'Offline'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMessagesLoading(true)
+                  void apiRequest<{ messages: ChatMessage[] }>(
+                    `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`
+                  )
+                    .then((data) => setMessages(data.messages))
+                    .catch((err: unknown) =>
+                      setError(
+                        err instanceof Error
+                          ? err.message
+                          : 'Unable to refresh messages.'
+                      )
+                    )
+                    .finally(() => setMessagesLoading(false))
+                }}
+                disabled={messagesLoading}
+                title="Refresh messages"
+                aria-label="Refresh messages"
+                className="rounded-lg px-3 py-2 text-sm text-gray-500 transition hover:bg-gray-100 disabled:opacity-40"
+              >
+                ↻
+              </button>
+            </header>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-8">
+              <div className="mx-auto mb-7 max-w-md text-center">
+                <span className="rounded-full bg-white px-4 py-2 text-[11px] text-gray-400 shadow-sm">
+                  Private conversation · Messages are visible to participants
+                </span>
+              </div>
+
+              {messagesLoading && messages.length === 0 && (
+                <p className="py-8 text-center text-sm text-gray-400">
+                  Loading messages...
+                </p>
+              )}
+
+              {!messagesLoading && messages.length === 0 && (
+                <div className="flex flex-1 flex-col items-center justify-center py-10 text-center">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-2xl text-[#F47721] shadow-sm">
+                    ✦
+                  </div>
+                  <h3 className="mt-5 text-lg font-bold text-gray-800">
+                    Start the conversation
+                  </h3>
+                  <p className="mt-2 max-w-xs text-sm leading-6 text-gray-400">
+                    Say hello to {selectedConversation.other_user.display_name}.
+                    Your messages will appear here.
+                  </p>
+                </div>
+              )}
+
+              <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+                {messages.map((message) => {
+                  const isMine =
+                    message.sender_id !==
+                    selectedConversation.other_user.nowv_id
+
+                  return (
+                    <div
+                      key={message.message_id}
+                      className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                    >
+                      <div
+                        className={`max-w-[85%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
+                          isMine
+                            ? 'rounded-br-md bg-[#171717] text-white'
+                            : 'rounded-bl-md border border-gray-100 bg-white text-gray-800'
+                        }`}
+                      >
+                        {message.message_type === 'attachment' ? (
+                          <div className="min-w-[220px]">
+                            <p className="mb-2 text-xs font-semibold">
+                              {message.attachment_kind === 'photo'
+                                ? 'Photo'
+                                : message.attachment_kind === 'video'
+                                  ? 'Video'
+                                  : 'Document'}
+                              {message.attachment_size_bytes
+                                ? ` · ${formatFileSize(message.attachment_size_bytes)}`
+                                : ''}
+                            </p>
+
+                            {message.attachment_kind === 'photo' &&
+                              attachmentPreviewUrls[message.message_id] && (
+                                <img
+                                  src={attachmentPreviewUrls[message.message_id]}
+                                  alt={message.attachment_caption || message.attachment_filename || 'Shared photo'}
+                                  loading="lazy"
+                                  className="mb-3 max-h-72 max-w-full rounded-xl object-contain"
+                                />
+                              )}
+
+                            {message.attachment_kind === 'video' &&
+                              attachmentPreviewUrls[message.message_id] && (
+                                <video
+                                  controls
+                                  preload="metadata"
+                                  src={attachmentPreviewUrls[message.message_id]}
+                                  className="mb-3 max-h-72 max-w-full rounded-xl"
+                                />
+                              )}
+
+                            <a
+                              href={`/api/v1/messaging/conversations/${message.conversation_id}/messages/${message.message_id}/attachment`}
+                              download={message.attachment_filename || undefined}
+                              className={`block break-all text-sm font-semibold underline underline-offset-2 ${
+                                isMine ? 'text-white' : 'text-[#D85F12]'
+                              }`}
+                            >
+                              {message.attachment_filename || 'Download attachment'}
+                            </a>
+
+                            {message.attachment_caption && (
+                              <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-5">
+                                {message.attachment_caption}
+                              </p>
+                            )}
+
+                            {message.transcription && (
+                              <div className={`mt-2 border-t pt-2 ${
+                                isMine ? 'border-white/15' : 'border-gray-100'
+                              }`}>
+                                <p className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                  isMine ? 'text-white/50' : 'text-gray-400'
+                                }`}>
+                                  Original speech · {message.transcription_language || message.source_language || 'Transcription'}
+                                </p>
+                                <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-5">
+                                  {message.transcription}
+                                </p>
+                              </div>
+                            )}
+
+                            {message.translated_text && (
+                              <div className={`mt-2 border-t pt-2 ${
+                                isMine ? 'border-white/15' : 'border-gray-100'
+                              }`}>
+                                <p className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                  isMine ? 'text-white/50' : 'text-gray-400'
+                                }`}>
+                                  Translation · {message.target_language || 'Recipient language'}
+                                </p>
+                                <div className="mt-1 flex items-start gap-2">
+                                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-sm leading-5">
+                                    {message.translated_text}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => speakTranslation(message)}
+                                    aria-label="Read translation aloud"
+                                    title="Read translation aloud"
+                                    className="shrink-0 rounded-md px-1 py-0.5 text-sm transition hover:bg-white/10"
+                                  >
+                                    <span aria-hidden="true">🔊</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : message.message_type === 'voice' ? (
+                          <div className="min-w-[220px]">
+                            <p className="mb-2 text-xs font-semibold">
+                              Voice message · {formatDuration(message.audio_duration_ms)}
+                            </p>
+                            <audio
+                              controls
+                              preload="none"
+                              src={
+                                message.local_audio_url ||
+                                `/api/v1/messaging/conversations/${message.conversation_id}/messages/${message.message_id}/audio`
+                              }
+                              className="mb-3 h-10 w-full"
+                            />
+                            {message.upload_status === 'uploading' && (
+                              <p role="status" className="mb-2 text-xs opacity-70">
+                                Uploading…
+                              </p>
+                            )}
+                            {message.upload_status === 'failed' && (
+                              <div className="mb-2 flex items-center gap-3 text-xs">
+                                <span className="text-red-400">Upload failed</span>
+                                <button
+                                  type="button"
+                                  onClick={() => void uploadVoiceMessage(message.message_id)}
+                                  disabled={voiceSending}
+                                  className={`font-semibold underline underline-offset-2 disabled:opacity-40 ${
+                                    isMine ? 'text-white' : 'text-[#D85F12]'
+                                  }`}
+                                >
+                                  Retry
+                                </button>
+                              </div>
+                            )}
+                            {message.transcription && (
+                              <div className={`border-t pt-2 ${
+                                isMine ? 'border-white/15' : 'border-gray-100'
+                              }`}>
+                                <p className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                  isMine ? 'text-white/50' : 'text-gray-400'
+                                }`}>
+                                  Original · {message.transcription_language || message.source_language || 'Transcription'}
+                                </p>
+                                <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-5">
+                                  {message.transcription}
+                                </p>
+                              </div>
+                            )}
+                            {message.translated_text && (
+                              <div className={`mt-2 border-t pt-2 ${
+                                isMine ? 'border-white/15' : 'border-gray-100'
+                              }`}>
+                                <p className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                  isMine ? 'text-white/50' : 'text-gray-400'
+                                }`}>
+                                  Translation · {message.target_language || 'Recipient language'}
+                                </p>
+                                <div className="mt-1 flex items-start gap-2">
+                                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-sm leading-5">
+                                    {message.translated_text}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => speakTranslation(message)}
+                                    aria-label="Read translation aloud"
+                                    title="Read translation aloud"
+                                    className="shrink-0 rounded-md px-1 py-0.5 text-sm transition hover:bg-white/10"
+                                  >
+                                    <span aria-hidden="true">🔊</span>
+                                  </button>
+                                </div>
+                                {message.translated_audio_available && (
+                                  <div className="mt-2">
+                                    <p className={`mb-1 text-[10px] font-semibold ${
+                                      isMine ? 'text-white/50' : 'text-gray-400'
+                                    }`}>
+                                      Listen to translation
+                                    </p>
+                                    <audio
+                                      controls
+                                      preload="none"
+                                      src={`/api/v1/messaging/conversations/${message.conversation_id}/messages/${message.message_id}/translated-audio`}
+                                      className="h-10 w-full"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <>
+                            <p className="whitespace-pre-wrap break-words text-sm leading-6">
+                              {message.body}
+                            </p>
+                            {message.translated_text && (
+                              <div className={`mt-2 border-t pt-2 ${
+                                isMine ? 'border-white/15' : 'border-gray-100'
+                              }`}>
+                                <p className={`text-[10px] font-semibold uppercase tracking-wide ${
+                                  isMine ? 'text-white/50' : 'text-gray-400'
+                                }`}>
+                                  Translation · {message.target_language || 'Recipient language'}
+                                </p>
+                                <div className="mt-1 flex items-start gap-2">
+                                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-sm leading-5">
+                                    {message.translated_text}
+                                  </p>
+                                  <button
+                                    type="button"
+                                    onClick={() => speakTranslation(message)}
+                                    aria-label="Read translation aloud"
+                                    title="Read translation aloud"
+                                    className="shrink-0 rounded-md px-1 py-0.5 text-sm transition hover:bg-white/10"
+                                  >
+                                    <span aria-hidden="true">🔊</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+                        <p
+                          className={`mt-1.5 text-right text-[10px] ${
+                            isMine ? 'text-white/45' : 'text-gray-400'
+                          }`}
+                        >
+                          {formatTime(message.created_at)}
+                          {isMine ? ' · You' : ''}
+                        </p>
+                      </div>
+                    </div>
+                  )
+                })}
+                <div ref={messagesEndRef} />
+              </div>
+            </div>
+
+            <div className="shrink-0 border-t border-gray-200 bg-white px-4 py-4 sm:px-8">
+              {selectedAttachment && (
+                <div className="mx-auto mb-3 flex max-w-3xl flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-[#f7f7f5] p-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-gray-700">
+                      {selectedAttachment.name}
+                    </p>
+                    <p className="text-[10px] text-gray-400">
+                      {formatFileSize(selectedAttachment.size)}
+                    </p>
+                  </div>
+                  <input
+                    value={attachmentCaption}
+                    onChange={(event) => setAttachmentCaption(event.target.value)}
+                    maxLength={2000}
+                    placeholder="Add a caption (optional)"
+                    aria-label="Attachment caption"
+                    className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#F47721]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void sendAttachment()}
+                    disabled={attachmentSending || sending || isRecording || voiceSending}
+                    className="rounded-lg bg-[#F47721] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                  >
+                    {attachmentSending ? 'Uploading...' : 'Send file'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAttachment(null)
+                      setAttachmentCaption('')
+                    }}
+                    disabled={attachmentSending}
+                    aria-label="Cancel attachment"
+                    className="rounded-lg px-2 py-2 text-xs text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+              <form
+                onSubmit={(event) => void sendMessage(event)}
+                className="mx-auto flex max-w-3xl items-end gap-3"
+              >
+                <input
+                  ref={attachmentInputRef}
+                  type="file"
+                  accept=".jpg,.jpeg,.png,.webp,.gif,.mp4,.mov,.webm,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx"
+                  onChange={selectAttachment}
+                  className="hidden"
+                  aria-label="Choose an attachment"
+                />
+                <button
+                  type="button"
+                  onClick={() => attachmentInputRef.current?.click()}
+                  disabled={!selectedConversation || attachmentSending || sending || isRecording || voiceSending}
+                  aria-label="Attach photo, video, or document"
+                  title="Attach photo, video, or document"
+                  className="h-12 shrink-0 rounded-xl border border-gray-200 bg-white px-3 text-sm font-semibold text-gray-700 transition hover:bg-gray-50 disabled:opacity-40"
+                >
+                  ＋
+                </button>
+                <textarea
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                      event.preventDefault()
+                      event.currentTarget.form?.requestSubmit()
+                    }
+                  }}
+                  rows={1}
+                  maxLength={4000}
+                  placeholder="Write a message..."
+                  aria-label="Write a message"
+                  className="max-h-32 min-h-[48px] min-w-0 flex-1 resize-y rounded-xl border border-gray-200 bg-[#f7f7f5] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-gray-400 focus:border-[#F47721] focus:ring-4 focus:ring-[#F47721]/10"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isRecording) stopVoiceRecording()
+                    else void startVoiceRecording()
+                  }}
+                  disabled={voiceSending || sending || attachmentSending}
+                  aria-label={isRecording ? 'Stop and send voice recording' : 'Record voice message'}
+                  className={`h-12 shrink-0 rounded-xl border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    isRecording
+                      ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                      : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                  }`}
+                >
+                  {isRecording ? 'Stop' : voiceSending ? 'Uploading...' : 'Voice'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!draft.trim() || sending || isRecording || voiceSending || attachmentSending}
+                  className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-[#F47721] px-5 text-sm font-semibold text-white transition hover:bg-[#e76b19] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {sending ? 'Sending...' : 'Send'}
+                  <span aria-hidden="true">➤</span>
+                </button>
+              </form>
+              <p className="mx-auto mt-2 max-w-3xl text-[10px] text-gray-400">
+                {isRecording
+                  ? 'Recording… Select Stop to send your voice message. Maximum 3 minutes.'
+                  : voiceSending
+                    ? 'Uploading your private voice message…'
+                    : 'Enter to send · Shift + Enter for a new line · Voice to record an audio note'}
+              </p>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-1 items-center justify-center p-8 text-center">
+            <div className="max-w-md">
+              <NowVSymbol />
+              <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[#E76B19]">
+                Communication without boundaries
+              </p>
+              <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">
+                Your people. Your conversations.
+              </h2>
+              <p className="mt-4 text-sm leading-7 text-gray-500">
+                Choose a conversation or find someone on NowV by their
+                username. Your next conversation starts here.
+              </p>
+              <button
+                type="button"
+                onClick={() => setView('people')}
+                className="mt-7 rounded-xl bg-[#171717] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#303030]"
+              >
+                Find people
+              </button>
+              <p className="mt-8 text-xs text-gray-400">
+                NowV · Trade with Confidence. Connect with Confidence.
+              </p>
+            </div>
+          </div>
+        )}
+      </section>
+    </main>
+  )
+}
+
+export default MessagingWorkspace

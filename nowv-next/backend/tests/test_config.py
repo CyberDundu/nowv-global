@@ -30,6 +30,11 @@ def test_production_accepts_secure_cookie():
         trusted_origins=["https://app.example.com"],
         supabase_url="https://example.supabase.co",
         supabase_service_key="test-service-key",
+        smtp_host="mail.privateemail.com",
+        smtp_username="info@nowvglobal.com",
+        smtp_password="test-only-smtp-secret",
+        email_from="info@nowvglobal.com",
+        frontend_url="https://app.example.com",
     )
     assert config.session_cookie_secure is True
     assert config.rate_limit_hmac_secret is not None

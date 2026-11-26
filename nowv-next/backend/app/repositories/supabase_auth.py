@@ -10,13 +10,17 @@ class UsernameTakenError(Exception):
     pass
 
 
+class EmailTakenError(Exception):
+    pass
+
+
 class SupabaseAuthRepository:
     """User identity and atomic login-protection operations."""
 
     TABLE = "nowv_users"
 
     USER_FIELDS = (
-        "nowv_id,username,display_name,preferred_lang,password_hash"
+        "nowv_id,username,email,email_verified_at,display_name,preferred_lang,password_hash"
     )
 
     def __init__(self, client: SyncPostgrestClient) -> None:
@@ -33,6 +37,8 @@ class SupabaseAuthRepository:
 
         if identifier.upper().startswith("NOWV-"):
             query = query.eq("nowv_id", identifier.upper())
+        elif "@" in identifier:
+            query = query.eq("email", identifier.lower())
         else:
             query = query.eq("username", identifier.lower())
 
@@ -68,10 +74,21 @@ class SupabaseAuthRepository:
         )
         return bool(data)
 
+    def email_exists(self, email: str) -> bool:
+        data = self._data(
+            self.client.table(self.TABLE)
+            .select("nowv_id")
+            .eq("email", email.lower())
+            .limit(1)
+            .execute()
+        )
+        return bool(data)
+
     def create_user(
         self,
         *,
         username: str,
+        email: str,
         display_name: str,
         preferred_lang: str,
         password_hash: str,
@@ -85,6 +102,7 @@ class SupabaseAuthRepository:
                     .insert({
                         "nowv_id": user_id,
                         "username": username.lower(),
+                        "email": email.lower(),
                         "display_name": display_name,
                         "preferred_lang": preferred_lang,
                         "password_hash": password_hash,
@@ -96,6 +114,8 @@ class SupabaseAuthRepository:
                     raise
                 if self.username_exists(username):
                     raise UsernameTakenError from None
+                if self.email_exists(email):
+                    raise EmailTakenError from None
                 continue
 
             if isinstance(data, list) and len(data) == 1:
@@ -124,6 +144,26 @@ class SupabaseAuthRepository:
             .eq("password_hash", old_hash)
             .execute()
         )
+
+    def update_profile(
+        self,
+        *,
+        user_id: str,
+        display_name: str,
+        preferred_lang: str,
+    ) -> None:
+        data = self._data(
+            self.client.table(self.TABLE)
+            .update({
+                "display_name": display_name,
+                "preferred_lang": preferred_lang,
+            })
+            .eq("nowv_id", user_id)
+            .select("nowv_id")
+            .execute()
+        )
+        if not isinstance(data, list) or len(data) != 1:
+            raise RuntimeError("Supabase did not confirm the profile update.")
 
     def claim_username(self, *, user_id: str, username: str) -> None:
         try:
@@ -295,6 +335,60 @@ class SupabaseAuthRepository:
         ):
             raise RuntimeError("Invalid login release response.")
         return data[0]["released"]
+
+    def issue_email_verification(
+        self,
+        *,
+        user_id: str,
+        token_hash: str,
+        ttl_seconds: int = 1800,
+    ) -> bool:
+        data = self._data(
+            self.client.rpc(
+                "nowv_issue_email_verification",
+                {
+                    "p_user_id": user_id,
+                    "p_token_hash": token_hash,
+                    "p_ttl_seconds": ttl_seconds,
+                },
+            ).execute()
+        )
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(data[0], dict)
+            or not isinstance(data[0].get("issued"), bool)
+        ):
+            raise RuntimeError("Invalid email verification issue response.")
+        return data[0]["issued"]
+
+    def consume_email_verification(self, token_hash: str) -> dict:
+        data = self._data(
+            self.client.rpc(
+                "nowv_consume_email_verification",
+                {"p_token_hash": token_hash},
+            ).execute()
+        )
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(data[0], dict)
+        ):
+            raise RuntimeError("Invalid email verification response.")
+
+        result = data[0]
+        verified = result.get("verified")
+        user_id = result.get("user_id")
+
+        if (
+            not isinstance(verified, bool)
+            or (user_id is not None and not isinstance(user_id, str))
+            or (verified and not user_id)
+            or (not verified and user_id is not None)
+        ):
+            raise RuntimeError("Invalid email verification response.")
+
+        return {"verified": verified, "user_id": user_id}
 
     def consume_rate_limit(
         self,
