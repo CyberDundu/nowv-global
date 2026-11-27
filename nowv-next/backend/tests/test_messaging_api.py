@@ -339,6 +339,27 @@ def test_send_message_forwards_reply_message_id(client):
     }]
 
 
+def test_send_message_forwards_forwarded_message_id(client):
+    test_client, service = client
+    forwarded_id = "2c864d20-51b7-4c6a-8d3e-9f1234567890"
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={
+            "body": "Forwarded message",
+            "forwarded_from_message_id": forwarded_id,
+        },
+    )
+
+    assert response.status_code == 201
+    assert service.send_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Forwarded message",
+        "forwarded_from_message_id": forwarded_id,
+    }]
+
+
 def test_send_message_rejects_client_supplied_sender_id(client):
     test_client, service = client
 

@@ -134,6 +134,10 @@ def send_message(
                if payload.source_language is not None else {}),
             **({"reply_to_message_id": payload.reply_to_message_id}
                if payload.reply_to_message_id is not None else {}),
+            **(
+                {"forwarded_from_message_id": payload.forwarded_from_message_id}
+                if payload.forwarded_from_message_id is not None else {}
+            ),
         )
     except InvalidMessagingInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

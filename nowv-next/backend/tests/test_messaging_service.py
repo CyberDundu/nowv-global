@@ -103,7 +103,7 @@ class FakeMessagingRepository:
 
     def create_message(
         self, *, conversation_id, sender_id, body,
-        reply_to_message_id=None
+        reply_to_message_id=None, forwarded_from_message_id=None
     ):
         result = {
             "message_id": "message-0001",
@@ -113,8 +113,20 @@ class FakeMessagingRepository:
         }
         if reply_to_message_id is not None:
             result["reply_to_message_id"] = reply_to_message_id
+        if forwarded_from_message_id is not None:
+            result["forwarded_from_message_id"] = forwarded_from_message_id
         self.message_calls.append(result)
         return result
+
+    def get_message_for_forward(self, *, message_id):
+        message = self.reference_messages.get(message_id)
+        if (
+            message is None
+            or message.get("deleted_at") is not None
+            or message.get("message_type", "text") != "text"
+        ):
+            return None
+        return message
 
     def get_message_for_reply(self, *, conversation_id, message_id):
         message = self.reference_messages.get(message_id)
@@ -469,6 +481,80 @@ def test_send_message_replies_to_existing_message(setup):
 
     assert result["reply_to_message_id"] == MESSAGE_ID
     assert repository.message_calls[0]["reply_to_message_id"] == MESSAGE_ID
+
+
+def test_send_message_forwards_accessible_text_message(setup):
+    service, repository = setup
+    destination_id = "7ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+    repository.memberships.add((destination_id, USER_ID))
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Original text to forward",
+        "message_type": "text",
+        "deleted_at": None,
+    }
+
+    result = service.send_message(
+        current_user_id=USER_ID,
+        conversation_id=destination_id,
+        body="Forwarded",
+        forwarded_from_message_id=MESSAGE_ID,
+    )
+
+    assert result["body"] == "Original text to forward"
+    assert result["forwarded_from_message_id"] == MESSAGE_ID
+    assert repository.message_calls[0]["forwarded_from_message_id"] == MESSAGE_ID
+
+
+def test_send_message_rejects_forward_from_inaccessible_conversation(setup):
+    service, repository = setup
+    destination_id = "7ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+    repository.memberships.add((destination_id, USER_ID))
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": "8ce4a2a8-0c01-4d5a-9c93-6a237e4f0123",
+        "body": "Private message",
+        "message_type": "text",
+        "deleted_at": None,
+    }
+
+    with pytest.raises(
+        InvalidMessagingInputError,
+        match="forwarding is unavailable",
+    ):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=destination_id,
+            body="Forwarded",
+            forwarded_from_message_id=MESSAGE_ID,
+        )
+
+    assert repository.message_calls == []
+
+
+def test_send_message_rejects_forward_into_same_conversation(setup):
+    service, repository = setup
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Original text",
+        "message_type": "text",
+        "deleted_at": None,
+    }
+
+    with pytest.raises(
+        InvalidMessagingInputError,
+        match="different conversation",
+    ):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            body="Forwarded",
+            forwarded_from_message_id=MESSAGE_ID,
+        )
+
+    assert repository.message_calls == []
 
 
 def test_send_message_rejects_unavailable_reply_source(setup):
@@ -1219,3 +1305,65 @@ def test_delete_message_maps_repository_invalid_input(setup):
             conversation_id=CONVERSATION_ID,
             message_id=MESSAGE_ID,
         )
+
+
+@pytest.mark.parametrize(
+    ("message_type", "deleted_at"),
+    [
+        ("image", None),
+        ("text", "2026-11-27T15:00:00+00:00"),
+    ],
+)
+def test_send_message_rejects_deleted_or_non_text_forward_sources(
+    setup, message_type, deleted_at
+):
+    service, repository = setup
+    destination_id = "7ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+    repository.memberships.add((destination_id, USER_ID))
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Unavailable source",
+        "message_type": message_type,
+        "deleted_at": deleted_at,
+    }
+
+    with pytest.raises(
+        InvalidMessagingInputError,
+        match="forwarding is unavailable",
+    ):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=destination_id,
+            body="Forwarded",
+            forwarded_from_message_id=MESSAGE_ID,
+        )
+
+    assert repository.message_calls == []
+
+
+def test_send_message_rejects_message_as_both_reply_and_forward(setup):
+    service, repository = setup
+    destination_id = "7ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+    repository.memberships.add((destination_id, USER_ID))
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Original text",
+        "message_type": "text",
+        "deleted_at": None,
+    }
+
+    with pytest.raises(
+        InvalidMessagingInputError,
+        match="both a reply and a forward",
+    ):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=destination_id,
+            body="Forwarded",
+            reply_to_message_id=MESSAGE_ID,
+            forwarded_from_message_id=MESSAGE_ID,
+        )
+
+    assert repository.message_calls == []

@@ -358,6 +358,36 @@ def test_create_message_persists_reply_message_id():
     },)
 
 
+def test_create_message_persists_forwarded_message_id():
+    repository, client = make_repository()
+    forwarded_id = "2c864d20-51b7-4c6a-8d3e-9f1234567890"
+    client.table_responses["nowv_messages"] = [[
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Forwarded text",
+            "forwarded_from_message_id": forwarded_id,
+        }
+    ]]
+
+    result = repository.create_message(
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        body="Forwarded text",
+        forwarded_from_message_id=forwarded_id,
+    )
+
+    assert result["forwarded_from_message_id"] == forwarded_id
+    _, query = client.table_calls[0]
+    assert methods(query, "insert")[0][1] == ({
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Forwarded text",
+        "forwarded_from_message_id": forwarded_id,
+    },)
+
+
 def test_get_message_for_reply_filters_conversation_and_deleted_messages():
     repository, client = make_repository()
     client.table_responses["nowv_messages"] = [[
@@ -1093,3 +1123,40 @@ def test_action_rpc_maps_expected_postgres_errors(sqlstate, expected_error):
             conversation_id=CONVERSATION_ID,
             message_id=MESSAGE_ID,
         )
+
+
+def test_get_message_for_forward_filters_to_non_deleted_text_messages():
+    repository, client = make_repository()
+    client.table_responses["nowv_messages"] = [[
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Original text",
+            "message_type": "text",
+        }
+    ]]
+
+    result = repository.get_message_for_forward(message_id=MESSAGE_ID)
+
+    assert result["message_id"] == MESSAGE_ID
+    assert result["conversation_id"] == CONVERSATION_ID
+
+    _, query = client.table_calls[0]
+    assert methods(query, "eq") == [
+        ("eq", ("message_id", MESSAGE_ID), {}),
+        ("eq", ("message_type", "text"), {}),
+    ]
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {}),
+    ]
+    assert methods(query, "limit") == [
+        ("limit", (1,), {}),
+    ]
+
+
+def test_get_message_for_forward_returns_none_when_unavailable():
+    repository, client = make_repository()
+    client.table_responses["nowv_messages"] = [[]]
+
+    assert repository.get_message_for_forward(message_id=MESSAGE_ID) is None

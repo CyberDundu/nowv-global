@@ -62,6 +62,9 @@ class SendMessageRequest(BaseModel):
     reply_to_message_id: str | None = Field(
         default=None, min_length=36, max_length=36
     )
+    forwarded_from_message_id: str | None = Field(
+        default=None, min_length=36, max_length=36
+    )
 
 class EditMessageRequest(BaseModel):
 

@@ -365,6 +365,95 @@ def test_private_messaging_round_trip_and_membership_enforcement(tmp_path):
                 message["body"] for message in history_b.json()["messages"]
             ] == expected_bodies
 
+            # Reply through the API and verify its persisted preview.
+            reply_response = client_b.post(
+                f"/api/v1/messaging/conversations/{conversation_id}/messages",
+                json={
+                    "body": "Replying to user A",
+                    "reply_to_message_id": sent_a.json()["message"]["message_id"],
+                },
+                headers={"Origin": _trusted_origin()},
+            )
+            assert reply_response.status_code == 201, reply_response.text
+            reply_message = reply_response.json()["message"]
+            assert reply_message["body"] == "Replying to user A"
+            assert reply_message["reply_to_message_id"] == (
+                sent_a.json()["message"]["message_id"]
+            )
+
+            reply_history = client_a.get(
+                f"/api/v1/messaging/conversations/{conversation_id}/messages"
+            )
+            assert reply_history.status_code == 200, reply_history.text
+            reply_item = next(
+                item for item in reply_history.json()["messages"]
+                if item["message_id"] == reply_message["message_id"]
+            )
+            assert reply_item["reply_preview"]["available"] is True
+            assert reply_item["reply_preview"]["body"] == "Hello from user A"
+            assert reply_item["reply_preview"]["sender_id"] == id_a
+
+            # Reject a reply to a message that does not exist.
+            invalid_reply = client_b.post(
+                f"/api/v1/messaging/conversations/{conversation_id}/messages",
+                json={
+                    "body": "Invalid reply",
+                    "reply_to_message_id": (
+                        "00000000-0000-0000-0000-000000000001"
+                    ),
+                },
+                headers={"Origin": _trusted_origin()},
+            )
+            assert invalid_reply.status_code == 422, invalid_reply.text
+
+            # Forward B's message from A-B into A-C.
+            forward_response = client_a.post(
+                f"/api/v1/messaging/conversations/{conversation_ac_id}/messages",
+                json={
+                    "body": "This supplied text must not replace the source",
+                    "forwarded_from_message_id": (
+                        sent_b.json()["message"]["message_id"]
+                    ),
+                },
+                headers={"Origin": _trusted_origin()},
+            )
+            assert forward_response.status_code == 201, forward_response.text
+            forwarded_message = forward_response.json()["message"]
+            assert forwarded_message["body"] == "Hello back from user B"
+            assert forwarded_message["forwarded_from_message_id"] == (
+                sent_b.json()["message"]["message_id"]
+            )
+
+            # Reject forwarding from a conversation the sender cannot access.
+            unauthorized_forward = client_c.post(
+                f"/api/v1/messaging/conversations/{conversation_ac_id}/messages",
+                json={
+                    "body": "Unauthorized forward",
+                    "forwarded_from_message_id": (
+                        sent_b.json()["message"]["message_id"]
+                    ),
+                },
+                headers={"Origin": _trusted_origin()},
+            )
+            assert unauthorized_forward.status_code == 422, (
+                unauthorized_forward.text
+            )
+
+            # Reject forwarding into the same conversation as the source.
+            same_conversation_forward = client_a.post(
+                f"/api/v1/messaging/conversations/{conversation_id}/messages",
+                json={
+                    "body": "Same conversation forward",
+                    "forwarded_from_message_id": (
+                        sent_a.json()["message"]["message_id"]
+                    ),
+                },
+                headers={"Origin": _trusted_origin()},
+            )
+            assert same_conversation_forward.status_code == 422, (
+                same_conversation_forward.text
+            )
+
             # A third authenticated account cannot read or send in this chat.
             unauthorized_send = client_c.post(
                 f"/api/v1/messaging/conversations/{conversation_id}/messages",

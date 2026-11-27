@@ -571,6 +571,7 @@ class SupabaseMessagingRepository:
         sender_id: str,
         body: str,
         reply_to_message_id: str | None = None,
+        forwarded_from_message_id: str | None = None,
     ) -> dict:
         """Insert a message using the server-derived sender identity."""
         payload = {
@@ -581,6 +582,11 @@ class SupabaseMessagingRepository:
         if reply_to_message_id is not None:
             payload["reply_to_message_id"] = self._uuid(
                 reply_to_message_id, description="reply message ID"
+            )
+        if forwarded_from_message_id is not None:
+            payload["forwarded_from_message_id"] = self._uuid(
+                forwarded_from_message_id,
+                description="forwarded message ID",
             )
         data = self._rows(
             self.client.table(self.MESSAGES_TABLE)
@@ -624,6 +630,31 @@ class SupabaseMessagingRepository:
             return None
         if len(data) != 1:
             raise RuntimeError("Supabase returned an invalid reply source.")
+        message = data[0]
+        message["message_id"] = self._uuid(
+            message.get("message_id"), description="message ID"
+        )
+        message["conversation_id"] = self._uuid(
+            message.get("conversation_id"), description="conversation ID"
+        )
+        return message
+
+    def get_message_for_forward(self, *, message_id: str) -> dict | None:
+        """Fetch a non-deleted text message that can be forwarded."""
+        data = self._rows(
+            self.client.table(self.MESSAGES_TABLE)
+            .select(self.MESSAGE_FIELDS)
+            .eq("message_id", message_id)
+            .eq("message_type", "text")
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute(),
+            description="forward source message",
+        )
+        if not data:
+            return None
+        if len(data) != 1:
+            raise RuntimeError("Supabase returned an invalid forward source.")
         message = data[0]
         message["message_id"] = self._uuid(
             message.get("message_id"), description="message ID"

@@ -372,6 +372,7 @@ class MessagingService:
         body: str,
         source_language: str | None = None,
         reply_to_message_id: str | None = None,
+        forwarded_from_message_id: str | None = None,
     ) -> dict:
         normalized_conversation_id = self._normalize_conversation_id(
             conversation_id
@@ -379,6 +380,11 @@ class MessagingService:
         normalized_reply_id = (
             self._normalize_message_id(reply_to_message_id)
             if reply_to_message_id is not None
+            else None
+        )
+        normalized_forward_id = (
+            self._normalize_message_id(forwarded_from_message_id)
+            if forwarded_from_message_id is not None
             else None
         )
 
@@ -401,6 +407,11 @@ class MessagingService:
         ):
             raise ConversationNotFoundError
 
+        if normalized_reply_id is not None and normalized_forward_id is not None:
+            raise InvalidMessagingInputError(
+                "A message cannot be both a reply and a forward."
+            )
+
         if normalized_reply_id is not None:
             replied_to = self.repository.get_message_for_reply(
                 conversation_id=normalized_conversation_id,
@@ -411,13 +422,40 @@ class MessagingService:
                     "The message you're replying to is unavailable."
                 )
 
+        if normalized_forward_id is not None:
+            if normalized_reply_id is not None:
+                raise InvalidMessagingInputError(
+                    "A message cannot be both a reply and a forward."
+                )
+            original = self.repository.get_message_for_forward(
+                message_id=normalized_forward_id
+            )
+            if (
+                original is None
+                or not self.repository.is_conversation_member(
+                    conversation_id=original["conversation_id"],
+                    user_id=current_user_id,
+                )
+            ):
+                raise InvalidMessagingInputError(
+                    "The message you're forwarding is unavailable."
+                )
+            if original["conversation_id"] == normalized_conversation_id:
+                raise InvalidMessagingInputError(
+                    "Choose a different conversation to forward this message."
+                )
+            normalized_body = original["body"]
+
         # Persist the original before attempting translation.
-        message = self.repository.create_message(
-            conversation_id=normalized_conversation_id,
-            sender_id=current_user_id,
-            body=normalized_body,
-            reply_to_message_id=normalized_reply_id,
-        )
+        create_kwargs = {
+            "conversation_id": normalized_conversation_id,
+            "sender_id": current_user_id,
+            "body": normalized_body,
+            "reply_to_message_id": normalized_reply_id,
+        }
+        if normalized_forward_id is not None:
+            create_kwargs["forwarded_from_message_id"] = normalized_forward_id
+        message = self.repository.create_message(**create_kwargs)
         return self._translate_text_after_save(
             message=message,
             conversation_id=normalized_conversation_id,

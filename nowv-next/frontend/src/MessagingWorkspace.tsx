@@ -45,6 +45,13 @@ type ChatMessage = {
   translated_audio_available?: boolean
   upload_status?: 'uploading' | 'failed'
   local_audio_url?: string
+  reply_preview?: {
+    available: boolean
+    message_id?: string
+    sender_id?: string
+    body?: string | null
+    message_type?: string
+  }
 }
 
 type PendingVoiceUpload = {
@@ -194,11 +201,17 @@ function MessagingWorkspace({
   const [isRecording, setIsRecording] = useState(false)
   const [voiceSending, setVoiceSending] = useState(false)
   const [attachmentSending, setAttachmentSending] = useState(false)
+  const [attachmentUploadFailed, setAttachmentUploadFailed] = useState(false)
   const [selectedAttachment, setSelectedAttachment] = useState<File | null>(null)
   const [attachmentCaption, setAttachmentCaption] = useState('')
   const [attachmentPreviewUrls, setAttachmentPreviewUrls] = useState<Record<string, string>>({})
   const [draft, setDraft] = useState('')
+  const [contextMenuMessageId, setContextMenuMessageId] = useState<string | null>(null)
+  const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null)
+  const [forwardingMessage, setForwardingMessage] = useState<ChatMessage | null>(null)
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
   const [error, setError] = useState('')
+  const [forwardSuccess, setForwardSuccess] = useState('')
   const [profileDisplayName, setProfileDisplayName] = useState(currentUser.display_name)
   const [profilePreferredLang, setProfilePreferredLang] = useState(currentUser.preferred_lang)
   const [profileSaving, setProfileSaving] = useState(false)
@@ -220,6 +233,7 @@ function MessagingWorkspace({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const attachmentInputRef = useRef<HTMLInputElement>(null)
+  const attachmentUploadControllerRef = useRef<AbortController | null>(null)
   const attachmentPreviewUrlsRef = useRef<Record<string, string>>({})
   const attachmentPreviewLoadingRef = useRef(new Set<string>())
   const voiceStreamRef = useRef<MediaStream | null>(null)
@@ -227,6 +241,15 @@ function MessagingWorkspace({
   const recordingLimitRef = useRef<number | null>(null)
   const pendingVoiceUploadsRef = useRef(new Map<string, PendingVoiceUpload>())
   const translatedTextAudioRef = useRef<HTMLAudioElement | null>(null)
+  const messageLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (messageLongPressTimerRef.current !== null) {
+        clearTimeout(messageLongPressTimerRef.current)
+      }
+    }
+  }, [])
 
   const selectedConversationId =
     selectedConversation?.conversation_id ?? null
@@ -236,6 +259,9 @@ function MessagingWorkspace({
     const previewLoadingIds = attachmentPreviewLoadingRef.current
     const pendingVoiceUploads = pendingVoiceUploadsRef.current
     return () => {
+      const attachmentController = attachmentUploadControllerRef.current
+      attachmentUploadControllerRef.current = null
+      attachmentController?.abort()
       if (recordingLimitRef.current !== null) {
         window.clearTimeout(recordingLimitRef.current)
       }
@@ -708,40 +734,160 @@ function MessagingWorkspace({
     }
   }
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  function openMessageMenu(messageId: string) {
+    setContextMenuMessageId(messageId)
+  }
 
-    const body = draft.trim()
-    if (!body || !selectedConversation || sending) return
+  function clearMessageLongPress() {
+    if (messageLongPressTimerRef.current !== null) {
+      clearTimeout(messageLongPressTimerRef.current)
+      messageLongPressTimerRef.current = null
+    }
+  }
 
-    setSending(true)
-    setError('')
-
+  async function copyMessage(message: ChatMessage) {
+    const text = message.body || message.attachment_caption || message.attachment_filename || ''
+    if (!text) return
     try {
-      const data = await apiRequest<{ message: ChatMessage }>(
-        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`,
+      await navigator.clipboard.writeText(text)
+      setContextMenuMessageId(null)
+    } catch {
+      setError('Unable to copy this message.')
+    }
+  }
+
+  function beginReply(message: ChatMessage) {
+    setReplyingTo(message)
+    setEditingMessageId(null)
+    setDraft('')
+    setForwardingMessage(null)
+    setContextMenuMessageId(null)
+  }
+
+  function beginEdit(message: ChatMessage) {
+    setEditingMessageId(message.message_id)
+    setReplyingTo(null)
+    setForwardingMessage(null)
+    setDraft(message.body)
+    setContextMenuMessageId(null)
+  }
+
+  async function deleteMessage(message: ChatMessage) {
+    if (!selectedConversation) return
+    if (!window.confirm('Delete this message?')) return
+    try {
+      const data = await apiRequest<{
+        message: { message_id: string; deleted_at: string }
+      }>(
+        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages/${message.message_id}`,
+        { method: 'DELETE' },
+      )
+      setMessages((current) =>
+        current.map((item) =>
+          item.message_id === message.message_id
+            ? {
+                ...item,
+                body: 'This message was deleted',
+                deleted_at: data.message.deleted_at,
+                translated_text: null,
+                transcription: null,
+                attachment_caption: null,
+                attachment_filename: null,
+              }
+            : item,
+        ),
+      )
+      setContextMenuMessageId(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete this message.')
+    }
+  }
+
+  async function changeMessageReaction(message: ChatMessage, emoji: string, remove = false) {
+    if (!selectedConversation) return
+    try {
+      await apiRequest(
+        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages/${message.message_id}/reactions`,
+        {
+          method: remove ? 'DELETE' : 'POST',
+          body: JSON.stringify({ emoji }),
+        },
+      )
+      setContextMenuMessageId(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update reaction.')
+    }
+  }
+
+  async function forwardMessageTo(message: ChatMessage, target: Conversation) {
+    if (message.message_type !== 'text' || message.deleted_at) return
+    try {
+      await apiRequest(
+        `/api/v1/messaging/conversations/${target.conversation_id}/messages`,
         {
           method: 'POST',
           body: JSON.stringify({
-            body,
+            body: message.body,
             source_language: currentUser.preferred_lang,
+            forwarded_from_message_id: message.message_id,
           }),
-        }
+        },
       )
-
-      setMessages((current) => {
-        if (current.some((item) => item.message_id === data.message.message_id)) {
-          return current
-        }
-        return [...current, data.message]
-      })
-
-      setDraft('')
       await refreshConversations()
+      setForwardingMessage(null)
+      setForwardSuccess(`Forwarded to ${target.other_user.display_name}.`)
+      setError('')
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to send your message.'
-      )
+      setForwardSuccess('')
+      setError(err instanceof Error ? err.message : 'Unable to forward this message.')
+    }
+  }
+
+  async function sendMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const body = draft.trim()
+    if (!body || !selectedConversation || sending) return
+    setSending(true)
+    setError('')
+    try {
+      if (editingMessageId) {
+        const data = await apiRequest<{ message: ChatMessage }>(
+          `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages/${editingMessageId}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ body }),
+          },
+        )
+        setMessages((current) =>
+          current.map((item) =>
+            item.message_id === editingMessageId ? data.message : item,
+          ),
+        )
+        setEditingMessageId(null)
+      } else {
+        const data = await apiRequest<{ message: ChatMessage }>(
+          `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              body,
+              source_language: currentUser.preferred_lang,
+              ...(replyingTo ? { reply_to_message_id: replyingTo.message_id } : {}),
+            }),
+          },
+        )
+        setMessages((current) => {
+          if (current.some((item) => item.message_id === data.message.message_id)) {
+            return current
+          }
+          return [...current, data.message]
+        })
+        setReplyingTo(null)
+        await refreshConversations()
+      }
+      setDraft('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send your message.')
     } finally {
       setSending(false)
     }
@@ -760,25 +906,32 @@ function MessagingWorkspace({
     setError('')
     setSelectedAttachment(file)
     setAttachmentCaption('')
+    setAttachmentUploadFailed(false)
   }
 
   async function sendAttachment() {
     if (!selectedAttachment || !selectedConversation || attachmentSending) return
 
+    const file = selectedAttachment
+    const conversationId = selectedConversation.conversation_id
+    const controller = new AbortController()
+    attachmentUploadControllerRef.current = controller
+
     setAttachmentSending(true)
+    setAttachmentUploadFailed(false)
     setError('')
 
     try {
       const form = new FormData()
-      form.append('attachment', selectedAttachment, selectedAttachment.name)
+      form.append('attachment', file, file.name)
       if (attachmentCaption.trim()) {
         form.append('caption', attachmentCaption.trim())
       }
       form.append('source_language', currentUser.preferred_lang)
 
       const data = await apiRequest<{ message: ChatMessage }>(
-        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/attachments`,
-        { method: 'POST', body: form }
+        `/api/v1/messaging/conversations/${conversationId}/attachments`,
+        { method: 'POST', body: form, signal: controller.signal }
       )
 
       setMessages((current) => {
@@ -789,16 +942,35 @@ function MessagingWorkspace({
       })
       setSelectedAttachment(null)
       setAttachmentCaption('')
+      setAttachmentUploadFailed(false)
+      if (attachmentInputRef.current) attachmentInputRef.current.value = ''
       await refreshConversations()
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to send attachment.'
-      )
+      if (!controller.signal.aborted) {
+        setAttachmentUploadFailed(true)
+        setError(
+          err instanceof Error ? err.message : 'Unable to send attachment.'
+        )
+      }
     } finally {
-      setAttachmentSending(false)
+      if (attachmentUploadControllerRef.current === controller) {
+        attachmentUploadControllerRef.current = null
+        setAttachmentSending(false)
+      }
     }
   }
 
+  function cancelAttachmentUpload() {
+    const controller = attachmentUploadControllerRef.current
+    attachmentUploadControllerRef.current = null
+    controller?.abort()
+    setAttachmentSending(false)
+    setSelectedAttachment(null)
+    setAttachmentCaption('')
+    setAttachmentUploadFailed(false)
+    setError('')
+    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+  }
   function stopVoiceRecording() {
     const recorder = mediaRecorderRef.current
     if (recorder && recorder.state === 'recording') {
@@ -1656,7 +1828,21 @@ function MessagingWorkspace({
                       className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
                     >
                       <div
-                        className={`max-w-[85%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
+                        onContextMenu={(event) => {
+                          event.preventDefault()
+                          openMessageMenu(message.message_id)
+                        }}
+                        onTouchStart={() => {
+                          clearMessageLongPress()
+                          messageLongPressTimerRef.current = setTimeout(
+                            () => openMessageMenu(message.message_id),
+                            550,
+                          )
+                        }}
+                        onTouchEnd={clearMessageLongPress}
+                        onTouchMove={clearMessageLongPress}
+                        onTouchCancel={clearMessageLongPress}
+                        className={`relative max-w-[85%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
                           isMine
                             ? 'rounded-br-md bg-[#171717] text-white'
                             : 'rounded-bl-md border border-gray-100 bg-white text-gray-800'
@@ -1877,6 +2063,52 @@ function MessagingWorkspace({
                             )}
                           </>
                         )}
+                        {message.reply_preview && (
+                          <div className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-xs ${
+                            isMine
+                              ? 'border-white/40 bg-white/10 text-white/75'
+                              : 'border-[#F47721] bg-gray-50 text-gray-600'
+                          }`}>
+                            <p className="font-semibold">Reply</p>
+                            <p className="truncate">
+                              {message.reply_preview.available
+                                ? message.reply_preview.body || 'Shared message'
+                                : 'Original message unavailable'}
+                            </p>
+                          </div>
+                        )}
+                        {contextMenuMessageId === message.message_id && (
+                          <div
+                            role="menu"
+                            aria-label="Message actions"
+                            className="absolute bottom-full right-0 z-30 mb-2 flex w-52 flex-col overflow-hidden rounded-xl border border-gray-200 bg-white p-1 text-left text-xs text-gray-800 shadow-xl"
+                          >
+                            <button type="button" role="menuitem" onClick={() => beginReply(message)} className="rounded-lg px-3 py-2 text-left hover:bg-gray-100">Reply</button>
+                            {isMine && message.message_type === 'text' && !message.deleted_at && (
+                              <button type="button" role="menuitem" onClick={() => beginEdit(message)} className="rounded-lg px-3 py-2 text-left hover:bg-gray-100">Edit message</button>
+                            )}
+                            {message.message_type === 'text' && !message.deleted_at && (
+                              <button type="button" role="menuitem" onClick={() => { setForwardingMessage(message); setForwardSuccess(''); setContextMenuMessageId(null); }} className="rounded-lg px-3 py-2 text-left hover:bg-gray-100">Forward</button>
+                            )}
+                            <button type="button" role="menuitem" onClick={() => void copyMessage(message)} className="rounded-lg px-3 py-2 text-left hover:bg-gray-100">Copy</button>
+                            {!message.deleted_at && (
+                              <div className="flex items-center justify-around border-t border-gray-100 px-1 py-2">
+                                {['👍', '❤️', '😂', '😮', '😢', '🙏'].map((emoji) => (
+                                  <button key={emoji} type="button" title={`React ${emoji}`} onClick={() => void changeMessageReaction(message, emoji)} className="rounded-md p-1 text-base hover:bg-gray-100">{emoji}</button>
+                                ))}
+                              </div>
+                            )}
+                            {!message.deleted_at && (
+                              <div className="flex gap-1 border-t border-gray-100 pt-1">
+                                <button type="button" role="menuitem" onClick={() => void changeMessageReaction(message, '👍', true)} className="flex-1 rounded-lg px-2 py-2 text-left hover:bg-gray-100">Remove 👍</button>
+                                {isMine && (
+                                  <button type="button" role="menuitem" onClick={() => void deleteMessage(message)} className="flex-1 rounded-lg px-2 py-2 text-left text-red-600 hover:bg-red-50">Delete</button>
+                                )}
+                              </div>
+                            )}
+                            <button type="button" onClick={() => setContextMenuMessageId(null)} className="rounded-lg px-3 py-2 text-left text-gray-400 hover:bg-gray-100">Close</button>
+                          </div>
+                        )}
                         <p
                           className={`mt-1.5 text-right text-[10px] ${
                             isMine ? 'text-white/45' : 'text-gray-400'
@@ -1895,6 +2127,51 @@ function MessagingWorkspace({
             </div>
 
             <div className="shrink-0 border-t border-gray-200 bg-white px-4 py-4 sm:px-8">
+              {(replyingTo || editingMessageId) && (
+                <div className="mx-auto mb-3 flex max-w-3xl items-center gap-3 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#D85F12]">
+                      {editingMessageId ? 'Editing message' : 'Replying to message'}
+                    </p>
+                    <p className="truncate text-xs text-gray-500">
+                      {editingMessageId
+                        ? 'Update your message below'
+                        : replyingTo?.body || replyingTo?.attachment_filename || 'Shared message'}
+                    </p>
+                  </div>
+                  <button type="button" onClick={() => { setReplyingTo(null); setEditingMessageId(null); setDraft(''); }} className="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-200">Cancel</button>
+                </div>
+              )}
+              {forwardingMessage && (
+                <div className="mx-auto mb-3 max-w-3xl rounded-xl border border-gray-200 bg-gray-50 p-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <p className="text-xs font-semibold text-gray-700">Forward to…</p>
+                    <button type="button" onClick={() => setForwardingMessage(null)} className="text-xs text-gray-500">Cancel</button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {conversations
+                      .filter((conversation) => conversation.conversation_id !== selectedConversation?.conversation_id)
+                      .map((conversation) => (
+                        <button
+                          key={conversation.conversation_id}
+                          type="button"
+                          onClick={() => void forwardMessageTo(forwardingMessage, conversation)}
+                          className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#F47721]"
+                        >
+                          {conversation.other_user.display_name}
+                        </button>
+                      ))}
+                    {conversations.length <= 1 && (
+                      <p className="text-xs text-gray-500">Start another conversation before forwarding.</p>
+                    )}
+                  </div>
+                </div>
+              )}
+              {forwardSuccess && (
+                <p role="status" className="mx-auto mb-3 max-w-3xl text-xs text-green-700">
+                  {forwardSuccess}
+                </p>
+              )}
               {selectedAttachment && (
                 <div className="mx-auto mb-3 flex max-w-3xl flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-[#f7f7f5] p-3">
                   <div className="min-w-0 flex-1">
@@ -1913,23 +2190,24 @@ function MessagingWorkspace({
                     aria-label="Attachment caption"
                     className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#F47721]"
                   />
+
                   <button
                     type="button"
                     onClick={() => void sendAttachment()}
                     disabled={attachmentSending || sending || isRecording || voiceSending}
                     className="rounded-lg bg-[#F47721] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
                   >
-                    {attachmentSending ? 'Uploading...' : 'Send file'}
+                    {attachmentSending
+                      ? 'Uploading...'
+                      : attachmentUploadFailed
+                        ? 'Retry upload'
+                        : 'Send file'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setSelectedAttachment(null)
-                      setAttachmentCaption('')
-                    }}
-                    disabled={attachmentSending}
+                    onClick={cancelAttachmentUpload}
                     aria-label="Cancel attachment"
-                    className="rounded-lg px-2 py-2 text-xs text-gray-500 hover:bg-gray-100 disabled:opacity-40"
+                    className="rounded-lg px-2 py-2 text-xs text-gray-500 hover:bg-gray-100"
                   >
                     Cancel
                   </button>
