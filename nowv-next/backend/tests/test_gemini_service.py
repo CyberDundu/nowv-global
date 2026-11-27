@@ -96,6 +96,9 @@ def test_text_translation_builds_correct_gemini_request():
     assert request["headers"]["Content-Type"] == "application/json"
     assert request["json"]["generationConfig"]["temperature"] == 0.2
     assert "English" in request["json"]["contents"][0]["parts"][0]["text"]
+    prompt = request["json"]["contents"][0]["parts"][0]["text"]
+    assert "internationally recognized English forms" in prompt
+    assert "China must remain China, never Sin" in prompt
     assert "French" in request["json"]["contents"][0]["parts"][0]["text"]
     assert "Good morning" in request["json"]["contents"][0]["parts"][0]["text"]
     assert calls["client_options"] == [{
@@ -189,6 +192,8 @@ def test_audio_request_encodes_private_audio_and_requests_json():
     )
     assert "English" in parts[1]["text"]
     assert "Mandarin Chinese" in parts[1]["text"]
+    assert "internationally recognized English forms" in parts[1]["text"]
+    assert "China must remain China, never Sin" in parts[1]["text"]
 
 
 def test_audio_rejects_invalid_provider_json():
@@ -364,6 +369,8 @@ def test_video_translation_sends_video_and_returns_transcript(mime_type):
     assert "video" in parts[1]["text"].lower()
     assert "English" in parts[1]["text"]
     assert "French" in parts[1]["text"]
+    assert "internationally recognized English forms" in parts[1]["text"]
+    assert "China must remain China, never Sin" in parts[1]["text"]
     assert calls["requests"][0]["json"]["generationConfig"][
         "responseMimeType"
     ] == "application/json"

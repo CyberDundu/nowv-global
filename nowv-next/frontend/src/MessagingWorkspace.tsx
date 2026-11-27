@@ -28,6 +28,8 @@ type ChatMessage = {
   sender_id: string
   body: string
   created_at: string
+  edited_at?: string | null
+  deleted_at?: string | null
   message_type?: 'text' | 'voice' | 'attachment'
   attachment_mime_type?: string | null
   attachment_filename?: string | null
@@ -214,6 +216,7 @@ function MessagingWorkspace({
   const lastReadMessageIdRef = useRef<string | null>(null)
   const [searchError, setSearchError] = useState('')
   const messagesEndRef = useRef<HTMLDivElement>(null)
+  const shouldAutoScrollRef = useRef(true)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
   const attachmentInputRef = useRef<HTMLInputElement>(null)
@@ -502,6 +505,7 @@ function MessagingWorkspace({
   useEffect(() => {
     if (!selectedConversationId) return
 
+    shouldAutoScrollRef.current = true
     let active = true
     let firstLoad = true
 
@@ -587,9 +591,13 @@ function MessagingWorkspace({
     selectedConversation?.other_user.display_name,
   ])
 
-  // Keep the latest message visible.
+  // Follow new messages only while the reader is near the bottom.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    if (!shouldAutoScrollRef.current) return
+    messagesEndRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'end',
+    })
   }, [messages])
 
   // Fetch authenticated image/video previews without exposing storage paths.
@@ -1600,7 +1608,15 @@ function MessagingWorkspace({
               </button>
             </header>
 
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-8">
+            <div
+              className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-8"
+              onScroll={(event) => {
+                const element = event.currentTarget
+                const distanceFromBottom =
+                  element.scrollHeight - element.scrollTop - element.clientHeight
+                shouldAutoScrollRef.current = distanceFromBottom < 120
+              }}
+            >
               <div className="mx-auto mb-7 max-w-md text-center">
                 <span className="rounded-full bg-white px-4 py-2 text-[11px] text-gray-400 shadow-sm">
                   Private conversation · Messages are visible to participants
@@ -1646,7 +1662,11 @@ function MessagingWorkspace({
                             : 'rounded-bl-md border border-gray-100 bg-white text-gray-800'
                         }`}
                       >
-                        {message.message_type === 'attachment' ? (
+                        {message.deleted_at ? (
+                          <p className="text-sm italic opacity-70">
+                            This message was deleted
+                          </p>
+                        ) : message.message_type === 'attachment' ? (
                           <div className="min-w-[220px]">
                             <p className="mb-2 text-xs font-semibold">
                               {message.attachment_kind === 'photo'
@@ -1863,6 +1883,7 @@ function MessagingWorkspace({
                           }`}
                         >
                           {formatTime(message.created_at)}
+                          {message.edited_at && !message.deleted_at ? ' · Edited' : ''}
                           {isMine ? ' · You' : ''}
                         </p>
                       </div>

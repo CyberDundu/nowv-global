@@ -49,7 +49,49 @@ class FakeMessagingService:
         self.attachment_send_error = None
         self.attachment_download_calls = []
         self.attachment_download_error = None
+        self.message_action_calls = []
+        self.message_action_error = None
+        self.edit_result = {
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Edited message",
+            "edited_at": "2026-11-27T15:00:00+00:00",
+        }
+        self.delete_result = {
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "deleted_at": "2026-11-27T15:01:00+00:00",
+        }
+        self.add_reaction_result = {
+            "reaction_id": "11111111-1111-4111-8111-111111111111",
+            "conversation_id": CONVERSATION_ID,
+            "message_id": "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901",
+            "user_id": USER_ID,
+            "emoji": "👍",
+            "created_at": "2026-11-27T15:02:00+00:00",
+        }
+        self.remove_reaction_result = True
 
+    def edit_text_message(self, **kwargs):
+        self.message_action_calls.append({"action": "edit", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return self.edit_result
+    def delete_message(self, **kwargs):
+        self.message_action_calls.append({"action": "delete", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return self.delete_result
+    def add_message_reaction(self, **kwargs):
+        self.message_action_calls.append({"action": "add_reaction", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return self.add_reaction_result
+    def remove_message_reaction(self, **kwargs):
+        self.message_action_calls.append({"action": "remove_reaction", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return self.remove_reaction_result
     def send_attachment_message(self, **kwargs):
         self.attachment_send_calls.append(kwargs)
         if self.attachment_send_error:
@@ -273,6 +315,27 @@ def test_send_message_uses_authenticated_sender(client):
         "current_user_id": USER_ID,
         "conversation_id": CONVERSATION_ID,
         "body": "Hello from the API",
+    }]
+
+
+def test_send_message_forwards_reply_message_id(client):
+    test_client, service = client
+    reply_id = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages",
+        json={
+            "body": "A reply from the API",
+            "reply_to_message_id": reply_id,
+        },
+    )
+
+    assert response.status_code == 201
+    assert service.send_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "A reply from the API",
+        "reply_to_message_id": reply_id,
     }]
 
 
@@ -692,3 +755,148 @@ def test_attachment_upload_requires_trusted_origin():
 
     assert response.status_code == 403
     assert service.attachment_send_calls == []
+
+MESSAGE_ID = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
+
+
+def test_edit_message_uses_authenticated_user(client):
+    test_client, service = client
+    response = test_client.patch(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}",
+        json={"body": "Edited message"},
+    )
+    assert response.status_code == 200
+    assert response.json()["message"]["body"] == "Edited message"
+    assert service.message_action_calls == [{
+        "action": "edit",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+        "body": "Edited message",
+    }]
+
+
+def test_edit_message_rejects_client_supplied_identity(client):
+    test_client, service = client
+    response = test_client.patch(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}",
+        json={"body": "Edited", "sender_id": "NOWV-ATTACKER001"},
+    )
+    assert response.status_code == 422
+    assert service.message_action_calls == []
+
+
+def test_edit_message_maps_non_member_to_not_found(client):
+    test_client, service = client
+    service.message_action_error = ConversationNotFoundError()
+    response = test_client.patch(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}",
+        json={"body": "Edited"},
+    )
+    assert response.status_code == 404
+
+
+def test_delete_message_uses_authenticated_user_and_returns_soft_delete(client):
+    test_client, service = client
+    response = test_client.delete(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}"
+    )
+    assert response.status_code == 200
+    assert response.json() == {"message": service.delete_result}
+    assert "storage_path" not in response.text
+    assert service.message_action_calls == [{
+        "action": "delete",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+    }]
+
+
+def test_delete_message_maps_non_member_to_not_found(client):
+    test_client, service = client
+    service.message_action_error = ConversationNotFoundError()
+    response = test_client.delete(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}"
+    )
+    assert response.status_code == 404
+
+
+def test_add_message_reaction_uses_authenticated_user(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions",
+        json={"emoji": "👍"},
+    )
+    assert response.status_code == 200
+    assert response.json()["reaction"]["emoji"] == "👍"
+    assert service.message_action_calls == [{
+        "action": "add_reaction",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+        "emoji": "👍",
+    }]
+
+
+def test_add_message_reaction_duplicate_is_idempotent(client):
+    test_client, service = client
+    service.add_reaction_result = None
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions",
+        json={"emoji": "👍"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"reaction": None}
+
+
+def test_add_message_reaction_rejects_extra_identity_fields(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions",
+        json={"emoji": "👍", "user_id": "NOWV-ATTACKER001"},
+    )
+    assert response.status_code == 422
+    assert service.message_action_calls == []
+
+
+def test_remove_message_reaction_uses_authenticated_user(client):
+    test_client, service = client
+    response = test_client.request(
+        "DELETE",
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions",
+        json={"emoji": "👍"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"removed": True}
+    assert service.message_action_calls == [{
+        "action": "remove_reaction",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+        "emoji": "👍",
+    }]
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("PATCH", f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}", {"body": "Edited"}),
+        ("DELETE", f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}", None),
+        ("POST", f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions", {"emoji": "👍"}),
+        ("DELETE", f"/api/v1/messaging/conversations/{CONVERSATION_ID}/messages/{MESSAGE_ID}/reactions", {"emoji": "👍"}),
+    ],
+)
+def test_message_action_writes_require_trusted_origin(method, path, payload):
+    service = FakeMessagingService()
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_current_session] = (
+        lambda: SimpleNamespace(user_id=USER_ID)
+    )
+    app.dependency_overrides[get_messaging_service] = lambda: service
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.request(method, path, json=payload)
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 403
+    assert service.message_action_calls == []

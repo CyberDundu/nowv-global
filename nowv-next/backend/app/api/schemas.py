@@ -59,3 +59,19 @@ class SendMessageRequest(BaseModel):
     source_language: str | None = Field(
         default=None, min_length=1, max_length=50
     )
+    reply_to_message_id: str | None = Field(
+        default=None, min_length=36, max_length=36
+    )
+
+class EditMessageRequest(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    body: str = Field(min_length=1, max_length=4000)
+
+
+class MessageReactionRequest(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    emoji: str = Field(min_length=1, max_length=16)

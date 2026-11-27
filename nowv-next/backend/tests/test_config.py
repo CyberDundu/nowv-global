@@ -12,7 +12,7 @@ def test_default_session_policy():
 
 
 def test_development_allows_local_http():
-    config = Settings(environment="development")
+    config = Settings(_env_file=None, environment="development")
     assert config.session_cookie_secure is False
 
 
@@ -108,7 +108,7 @@ def test_http_only_cookie_is_required():
 
 def test_samesite_none_requires_secure_cookie():
     with pytest.raises(ValidationError):
-        Settings(session_cookie_samesite="none")
+        Settings(_env_file=None, session_cookie_samesite="none")
 
 
 def test_supabase_settings_are_optional():

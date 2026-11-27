@@ -3,6 +3,10 @@ from uuid import UUID
 
 import pytest
 
+from app.repositories.messaging_errors import (
+    RepositoryInvalidInputError,
+    RepositoryRecordNotFoundError,
+)
 from app.services.messaging import (
     ConversationNotFoundError,
     InvalidMessagingInputError,
@@ -14,6 +18,7 @@ from app.services.messaging import (
 USER_ID = "NOWV-API1234"
 OTHER_USER_ID = "NOWV-OTHER001"
 CONVERSATION_ID = "5ce4a2a8-0c01-4d5a-9c93-6a237e4f0123"
+MESSAGE_ID = "1b753c1f-42a0-4b5c-9e1b-2a1e4c7d8901"
 
 
 def profile(user_id=OTHER_USER_ID):
@@ -44,6 +49,7 @@ class FakeMessagingRepository:
         self.history_calls = []
         self.conversations = []
         self.messages = []
+        self.reference_messages = {}
         self.created_message = None
         self.read_calls = []
         self.presence_calls = []
@@ -53,6 +59,11 @@ class FakeMessagingRepository:
             "server_time": "2026-11-25T14:00:00+00:00",
             "messages": [],
         }
+        self.action_calls = []
+        self.edit_result = None
+        self.delete_result = None
+        self.add_reaction_result = None
+        self.remove_reaction_result = True
 
     def search_users(self, *, current_user_id, username_prefix, limit=20):
         self.search_calls.append({
@@ -90,15 +101,30 @@ class FakeMessagingRepository:
     def list_conversations(self, *, user_id, limit=50):
         return self.conversations[:limit]
 
-    def create_message(self, *, conversation_id, sender_id, body):
+    def create_message(
+        self, *, conversation_id, sender_id, body,
+        reply_to_message_id=None
+    ):
         result = {
             "message_id": "message-0001",
             "conversation_id": conversation_id,
             "sender_id": sender_id,
             "body": body,
         }
+        if reply_to_message_id is not None:
+            result["reply_to_message_id"] = reply_to_message_id
         self.message_calls.append(result)
         return result
+
+    def get_message_for_reply(self, *, conversation_id, message_id):
+        message = self.reference_messages.get(message_id)
+        if (
+            message is None
+            or message.get("conversation_id") != conversation_id
+            or message.get("deleted_at") is not None
+        ):
+            return None
+        return message
 
     def update_message_translation(
         self, *, conversation_id, message_id, translated_text,
@@ -117,6 +143,57 @@ class FakeMessagingRepository:
             "source_language": source_language,
             "target_language": target_language,
         }
+
+    def edit_text_message(
+        self, *, user_id, conversation_id, message_id, body
+    ):
+        self.action_calls.append({
+            "action": "edit", "user_id": user_id,
+            "conversation_id": conversation_id, "message_id": message_id,
+            "body": body,
+        })
+        return self.edit_result or {
+            "message": {
+                "message_id": message_id, "conversation_id": conversation_id,
+                "sender_id": user_id, "message_type": "text", "body": body,
+                "edited_at": "2026-11-27T15:00:00+00:00",
+            },
+            "previous_translated_text_audio_storage_path": None,
+        }
+
+    def delete_message(self, *, user_id, conversation_id, message_id):
+        self.action_calls.append({
+            "action": "delete", "user_id": user_id,
+            "conversation_id": conversation_id, "message_id": message_id,
+        })
+        return self.delete_result or {
+            "message_id": message_id,
+            "deleted_at": "2026-11-27T15:01:00+00:00",
+            "audio_storage_path": None,
+            "translated_audio_storage_path": None,
+            "translated_text_audio_storage_path": None,
+            "attachment_storage_path": None,
+        }
+
+    def add_message_reaction(
+        self, *, user_id, conversation_id, message_id, emoji
+    ):
+        self.action_calls.append({
+            "action": "add_reaction", "user_id": user_id,
+            "conversation_id": conversation_id, "message_id": message_id,
+            "emoji": emoji,
+        })
+        return self.add_reaction_result
+
+    def remove_message_reaction(
+        self, *, user_id, conversation_id, message_id, emoji
+    ):
+        self.action_calls.append({
+            "action": "remove_reaction", "user_id": user_id,
+            "conversation_id": conversation_id, "message_id": message_id,
+            "emoji": emoji,
+        })
+        return self.remove_reaction_result
 
     def mark_conversation_read(self, *, conversation_id, user_id):
         self.read_calls.append({
@@ -151,6 +228,19 @@ class FakeMessagingRepository:
             "limit": limit,
         })
         return self.messages[offset:offset + limit]
+
+    def list_message_reply_previews(self, *, conversation_id, message_ids):
+        self.reply_preview_calls = getattr(self, "reply_preview_calls", [])
+        self.reply_preview_calls.append({
+            "conversation_id": conversation_id,
+            "message_ids": message_ids,
+        })
+        return [
+            message for message_id, message in self.reference_messages.items()
+            if message_id in message_ids
+            and message.get("conversation_id") == conversation_id
+            and message.get("deleted_at") is None
+        ]
 
 
 @pytest.fixture
@@ -361,6 +451,57 @@ def test_send_message_trims_body_and_uses_current_session_identity(setup):
     assert repository.message_calls == [result]
 
 
+def test_send_message_replies_to_existing_message(setup):
+    service, repository = setup
+    repository.reference_messages[MESSAGE_ID] = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "body": "Original message",
+        "deleted_at": None,
+    }
+
+    result = service.send_message(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        body="My reply",
+        reply_to_message_id=MESSAGE_ID,
+    )
+
+    assert result["reply_to_message_id"] == MESSAGE_ID
+    assert repository.message_calls[0]["reply_to_message_id"] == MESSAGE_ID
+
+
+def test_send_message_rejects_unavailable_reply_source(setup):
+    service, repository = setup
+
+    with pytest.raises(
+        InvalidMessagingInputError,
+        match="replying to is unavailable",
+    ):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            body="My reply",
+            reply_to_message_id=MESSAGE_ID,
+        )
+
+    assert repository.message_calls == []
+
+
+def test_send_message_rejects_invalid_reply_message_id(setup):
+    service, repository = setup
+
+    with pytest.raises(InvalidMessagingInputError):
+        service.send_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            body="My reply",
+            reply_to_message_id="not-a-uuid",
+        )
+
+    assert repository.message_calls == []
+
+
 def test_send_message_rejects_non_member(setup):
     service, repository = setup
 
@@ -442,6 +583,116 @@ def test_list_messages_returns_chronological_order(setup):
         "offset": 0,
         "limit": 3,
     }]
+
+
+def test_list_messages_includes_batch_loaded_reply_preview(setup):
+    service, repository = setup
+    original_id = "44444444-4444-4444-8444-444444444444"
+    reply_id = "55555555-5555-4555-8555-555555555555"
+
+    repository.messages = [{
+        "message_id": reply_id,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "My reply",
+        "message_type": "text",
+        "reply_to_message_id": original_id,
+    }]
+    repository.reference_messages[original_id] = {
+        "message_id": original_id,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": OTHER_USER_ID,
+        "body": "Original message",
+        "message_type": "text",
+    }
+
+    result = service.list_messages(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+    )
+
+    assert result[0]["reply_preview"] == {
+        "available": True,
+        "message_id": original_id,
+        "sender_id": OTHER_USER_ID,
+        "body": "Original message",
+        "message_type": "text",
+    }
+    assert repository.reply_preview_calls == [{
+        "conversation_id": CONVERSATION_ID,
+        "message_ids": [original_id],
+    }]
+
+
+def test_list_messages_marks_missing_reply_original_unavailable(setup):
+    service, repository = setup
+    original_id = "44444444-4444-4444-8444-444444444444"
+
+    repository.messages = [{
+        "message_id": "55555555-5555-4555-8555-555555555555",
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Reply",
+        "message_type": "text",
+        "reply_to_message_id": original_id,
+    }]
+
+    result = service.list_messages(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+    )
+
+    assert result[0]["reply_preview"] == {"available": False}
+
+
+def test_list_messages_deduplicates_reply_preview_lookup_ids(setup):
+    service, repository = setup
+    original_id = "44444444-4444-4444-8444-444444444444"
+
+    repository.messages = [
+        {
+            "message_id": "55555555-5555-4555-8555-555555555555",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Second reply",
+            "message_type": "text",
+            "reply_to_message_id": original_id,
+        },
+        {
+            "message_id": "66666666-6666-4666-8666-666666666666",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "First reply",
+            "message_type": "text",
+            "reply_to_message_id": original_id,
+        },
+    ]
+
+    service.list_messages(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+    )
+
+    assert len(repository.reply_preview_calls) == 1
+    assert repository.reply_preview_calls[0]["message_ids"] == [original_id]
+
+
+def test_list_messages_skips_reply_lookup_when_page_has_no_replies(setup):
+    service, repository = setup
+    repository.messages = [{
+        "message_id": "55555555-5555-4555-8555-555555555555",
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Ordinary message",
+        "message_type": "text",
+    }]
+
+    service.list_messages(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+    )
+
+    assert getattr(repository, "reply_preview_calls", []) == []
 
 
 def test_list_messages_rejects_non_member(setup):
@@ -627,3 +878,344 @@ def test_list_incoming_messages_rejects_invalid_cursor(
         )
 
     assert repository.incoming_calls == []
+
+class RecordingStorage:
+    def __init__(self, *, fail=False):
+        self.deleted = []
+        self.fail = fail
+
+    def delete(self, storage_path):
+        self.deleted.append(storage_path)
+        if self.fail:
+            from app.services.voice_storage import VoiceStorageError
+            raise VoiceStorageError("cleanup failed")
+
+
+class RecordingAttachmentStorage:
+    def __init__(self, *, fail=False):
+        self.deleted = []
+        self.fail = fail
+
+    def delete(self, storage_path):
+        self.deleted.append(storage_path)
+        if self.fail:
+            from app.services.attachment_storage import AttachmentStorageError
+            raise AttachmentStorageError("cleanup failed")
+
+
+def test_edit_text_message_uses_authenticated_member_and_cleans_old_audio(setup):
+    service, repository = setup
+    voice_storage = RecordingStorage()
+    service.voice_storage = voice_storage
+    old_audio = f"{CONVERSATION_ID}/text-audio/old.wav"
+    repository.edit_result = {
+        "message": {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "message_type": "text",
+            "body": "Updated text",
+            "edited_at": "2026-11-27T15:00:00+00:00",
+        },
+        "previous_translated_text_audio_storage_path": old_audio,
+    }
+
+    result = service.edit_text_message(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID.upper(),
+        message_id=MESSAGE_ID.upper(),
+        body="  Updated text  ",
+    )
+
+    assert result["body"] == "Updated text"
+    assert repository.action_calls == [{
+        "action": "edit", "user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID, "message_id": MESSAGE_ID,
+        "body": "Updated text",
+    }]
+    assert voice_storage.deleted == [old_audio]
+
+
+def test_edit_text_message_rejects_non_member(setup):
+    service, repository = setup
+    with pytest.raises(ConversationNotFoundError):
+        service.edit_text_message(
+            current_user_id="NOWV-ATTACKER001",
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            body="Changed",
+        )
+    assert repository.action_calls == []
+
+
+@pytest.mark.parametrize("body", [None, "", "   ", "x" * 4001])
+def test_edit_text_message_rejects_invalid_body(setup, body):
+    service, repository = setup
+    with pytest.raises(InvalidMessagingInputError):
+        service.edit_text_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            body=body,
+        )
+    assert repository.action_calls == []
+
+
+def test_edit_text_message_rejects_invalid_message_id(setup):
+    service, repository = setup
+    with pytest.raises(InvalidMessagingInputError):
+        service.edit_text_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id="not-a-uuid",
+            body="Changed",
+        )
+    assert repository.action_calls == []
+
+
+def test_delete_message_cleans_private_files_and_hides_storage_paths(setup):
+    service, repository = setup
+    voice_storage = RecordingStorage()
+    attachment_storage = RecordingAttachmentStorage()
+    service.voice_storage = voice_storage
+    service.attachment_storage = attachment_storage
+    repository.delete_result = {
+        "message_id": MESSAGE_ID,
+        "deleted_at": "2026-11-27T15:01:00+00:00",
+        "audio_storage_path": f"{CONVERSATION_ID}/voice/original.webm",
+        "translated_audio_storage_path": f"{CONVERSATION_ID}/voice/translated.wav",
+        "translated_text_audio_storage_path": f"{CONVERSATION_ID}/voice/text.wav",
+        "attachment_storage_path": f"{CONVERSATION_ID}/attachments/photo.jpg",
+    }
+
+    result = service.delete_message(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    )
+
+    assert result == {
+        "message_id": MESSAGE_ID,
+        "deleted_at": "2026-11-27T15:01:00+00:00",
+    }
+    assert len(voice_storage.deleted) == 3
+    assert set(voice_storage.deleted) == {
+        f"{CONVERSATION_ID}/voice/original.webm",
+        f"{CONVERSATION_ID}/voice/translated.wav",
+        f"{CONVERSATION_ID}/voice/text.wav",
+    }
+    assert attachment_storage.deleted == [
+        f"{CONVERSATION_ID}/attachments/photo.jpg"
+    ]
+
+
+def test_delete_message_rejects_non_member(setup):
+    service, repository = setup
+    with pytest.raises(ConversationNotFoundError):
+        service.delete_message(
+            current_user_id="NOWV-ATTACKER001",
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+        )
+    assert repository.action_calls == []
+
+
+def test_delete_message_succeeds_when_storage_cleanup_fails(setup):
+    service, repository = setup
+    voice_storage = RecordingStorage(fail=True)
+    attachment_storage = RecordingAttachmentStorage(fail=True)
+    service.voice_storage = voice_storage
+    service.attachment_storage = attachment_storage
+    repository.delete_result = {
+        "message_id": MESSAGE_ID,
+        "deleted_at": "2026-11-27T15:01:00+00:00",
+        "audio_storage_path": f"{CONVERSATION_ID}/voice/original.webm",
+        "translated_audio_storage_path": None,
+        "translated_text_audio_storage_path": None,
+        "attachment_storage_path": f"{CONVERSATION_ID}/attachments/photo.jpg",
+    }
+
+    result = service.delete_message(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    )
+
+    assert result["message_id"] == MESSAGE_ID
+    assert len(voice_storage.deleted) == 1
+    assert len(attachment_storage.deleted) == 1
+
+
+def test_add_message_reaction_uses_authenticated_member(setup):
+    service, repository = setup
+    expected = {
+        "reaction_id": "11111111-1111-4111-8111-111111111111",
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+        "user_id": USER_ID,
+        "emoji": "👍",
+        "created_at": "2026-11-27T15:02:00+00:00",
+    }
+    repository.add_reaction_result = expected
+
+    result = service.add_message_reaction(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID.upper(),
+        message_id=MESSAGE_ID.upper(),
+        emoji="👍",
+    )
+
+    assert result == expected
+    assert repository.action_calls == [{
+        "action": "add_reaction", "user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID, "message_id": MESSAGE_ID,
+        "emoji": "👍",
+    }]
+
+
+@pytest.mark.parametrize("emoji", [None, "", "  👍", "👍  ", "x" * 17])
+def test_add_message_reaction_rejects_invalid_emoji(setup, emoji):
+    service, repository = setup
+    with pytest.raises(InvalidMessagingInputError):
+        service.add_message_reaction(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            emoji=emoji,
+        )
+    assert repository.action_calls == []
+
+
+def test_add_message_reaction_rejects_non_member(setup):
+    service, repository = setup
+    with pytest.raises(ConversationNotFoundError):
+        service.add_message_reaction(
+            current_user_id="NOWV-ATTACKER001",
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            emoji="👍",
+        )
+    assert repository.action_calls == []
+
+
+def test_remove_message_reaction_uses_authenticated_member(setup):
+    service, repository = setup
+    repository.remove_reaction_result = True
+
+    result = service.remove_message_reaction(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        emoji="❤️",
+    )
+
+    assert result is True
+    assert repository.action_calls == [{
+        "action": "remove_reaction", "user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID, "message_id": MESSAGE_ID,
+        "emoji": "❤️",
+    }]
+
+
+def test_remove_message_reaction_rejects_non_member(setup):
+    service, repository = setup
+    with pytest.raises(ConversationNotFoundError):
+        service.remove_message_reaction(
+            current_user_id="NOWV-ATTACKER001",
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            emoji="👍",
+        )
+    assert repository.action_calls == []
+
+
+def test_list_messages_keeps_deleted_entry_but_hides_its_content(setup):
+    service, repository = setup
+    deleted_at = "2026-11-27T15:30:00+00:00"
+    repository.messages = [
+        {
+            "message_id": "22222222-2222-4222-8222-222222222222",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": OTHER_USER_ID,
+            "body": "Newest visible message",
+            "created_at": "2026-11-27T15:20:00+00:00",
+            "message_type": "text",
+        },
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "SECRET DELETED BODY",
+            "created_at": "2026-11-27T15:10:00+00:00",
+            "message_type": "attachment",
+            "deleted_at": deleted_at,
+            "translated_text": "SECRET TRANSLATION",
+            "transcription": "SECRET TRANSCRIPTION",
+            "attachment_filename": "private.pdf",
+            "attachment_size_bytes": 456,
+        },
+        {
+            "message_id": "33333333-3333-4333-8333-333333333333",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": OTHER_USER_ID,
+            "body": "Oldest visible message",
+            "created_at": "2026-11-27T15:00:00+00:00",
+            "message_type": "text",
+        },
+    ]
+
+    result = service.list_messages(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        limit=3,
+    )
+
+    assert [item["message_id"] for item in result] == [
+        "33333333-3333-4333-8333-333333333333",
+        MESSAGE_ID,
+        "22222222-2222-4222-8222-222222222222",
+    ]
+    deleted = result[1]
+    assert deleted == {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "This message was deleted",
+        "created_at": "2026-11-27T15:10:00+00:00",
+        "message_type": "text",
+        "deleted_at": deleted_at,
+    }
+    assert "SECRET DELETED BODY" not in repr(result)
+    assert "SECRET TRANSLATION" not in repr(result)
+    assert "private.pdf" not in repr(result)
+
+
+def test_edit_text_message_maps_repository_missing_to_not_found(setup):
+    service, repository = setup
+
+    def fail(**kwargs):
+        raise RepositoryRecordNotFoundError("not found")
+
+    repository.edit_text_message = fail
+    with pytest.raises(ConversationNotFoundError):
+        service.edit_text_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            body="Updated body",
+        )
+
+
+def test_delete_message_maps_repository_invalid_input(setup):
+    service, repository = setup
+
+    def fail(**kwargs):
+        raise RepositoryInvalidInputError("invalid")
+
+    repository.delete_message = fail
+    with pytest.raises(InvalidMessagingInputError):
+        service.delete_message(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+        )

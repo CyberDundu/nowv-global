@@ -6,6 +6,12 @@ from typing import Any
 from uuid import UUID
 
 from postgrest import SyncPostgrestClient
+from postgrest.exceptions import APIError
+
+from app.repositories.messaging_errors import (
+    RepositoryInvalidInputError,
+    RepositoryRecordNotFoundError,
+)
 
 
 class SupabaseMessagingRepository:
@@ -27,7 +33,8 @@ class SupabaseMessagingRepository:
         "transcription_language,translated_text,source_language,"
         "target_language,translated_audio_available,translated_text_audio_available,"
         "attachment_mime_type,attachment_filename,attachment_size_bytes,"
-        "attachment_kind,attachment_caption"
+        "attachment_kind,attachment_caption,"
+        "edited_at,deleted_at,reply_to_message_id,forwarded_from_message_id"
     )
     PRIVATE_VOICE_FIELDS = (
         "message_id,conversation_id,audio_storage_path,audio_mime_type,"
@@ -47,6 +54,21 @@ class SupabaseMessagingRepository:
         if not hasattr(response, "data"):
             raise RuntimeError("Supabase returned an invalid response.")
         return response.data
+
+    def _execute_action_rpc(self, function_name: str, params: dict) -> Any:
+        """Translate expected PostgreSQL action errors into repository errors."""
+        try:
+            return self.client.rpc(function_name, params).execute()
+        except APIError as exc:
+            if exc.code == "P0002":
+                raise RepositoryRecordNotFoundError(
+                    "Message not found or action not permitted."
+                ) from exc
+            if exc.code == "22023":
+                raise RepositoryInvalidInputError(
+                    "Invalid message action input."
+                ) from exc
+            raise
 
     @classmethod
     def _rows(cls, response: Any, *, description: str) -> list[dict]:
@@ -344,21 +366,225 @@ class SupabaseMessagingRepository:
         # The SQL function returns VOID; RPC completion confirms success.
         self._data(response)
 
+    @staticmethod
+    def _private_storage_path(value: Any, conversation_id: str) -> str | None:
+        """Validate that a private object path stays inside its conversation."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise RuntimeError("Supabase returned an invalid private storage path.")
+        parts = value.split("/")
+        if (
+            not value.startswith(f"{conversation_id}/")
+            or len(parts) < 2
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            raise RuntimeError("Supabase returned an invalid private storage path.")
+        return value
+
+    def edit_text_message(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+        body: str,
+    ) -> dict:
+        """Edit the caller's text message through the ownership-checking RPC."""
+        expected_conversation_id = self._uuid(
+            conversation_id, description="conversation ID"
+        )
+        expected_message_id = self._uuid(message_id, description="message ID")
+        result = self._data(
+            self._execute_action_rpc("nowv_edit_text_message", {
+                    "p_user_id": user_id,
+                    "p_conversation_id": expected_conversation_id,
+                    "p_message_id": expected_message_id,
+                    "p_body": body,
+                })
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
+            raise RuntimeError("Supabase returned an invalid edited message result.")
+
+        message = dict(result["message"])
+        returned_message_id = self._uuid(
+            message.get("message_id"), description="edited message ID"
+        )
+        returned_conversation_id = self._uuid(
+            message.get("conversation_id"), description="edited conversation ID"
+        )
+        if (
+            returned_message_id != expected_message_id
+            or returned_conversation_id != expected_conversation_id
+            or message.get("sender_id") != user_id
+            or message.get("message_type") != "text"
+            or not isinstance(message.get("body"), str)
+        ):
+            raise RuntimeError("Supabase returned an invalid edited message result.")
+        message["message_id"] = returned_message_id
+        message["conversation_id"] = returned_conversation_id
+        message["edited_at"] = self._timestamp(
+            message.get("edited_at"), description="edited timestamp"
+        )
+
+        previous_audio_path = self._private_storage_path(
+            result.get("previous_translated_text_audio_storage_path"),
+            expected_conversation_id,
+        )
+        # Private object paths must remain inside the repository/service boundary.
+        for field in (
+            "audio_storage_path",
+            "translated_audio_storage_path",
+            "translated_text_audio_storage_path",
+            "attachment_storage_path",
+        ):
+            message.pop(field, None)
+        return {
+            "message": message,
+            "previous_translated_text_audio_storage_path": previous_audio_path,
+        }
+
+    def delete_message(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> dict:
+        """Soft-delete the caller's message and return private paths for cleanup."""
+        expected_conversation_id = self._uuid(
+            conversation_id, description="conversation ID"
+        )
+        expected_message_id = self._uuid(message_id, description="message ID")
+        result = self._data(
+            self._execute_action_rpc("nowv_delete_message", {
+                    "p_user_id": user_id,
+                    "p_conversation_id": expected_conversation_id,
+                    "p_message_id": expected_message_id,
+                })
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("Supabase returned an invalid deleted message result.")
+        returned_message_id = self._uuid(
+            result.get("message_id"), description="deleted message ID"
+        )
+        if returned_message_id != expected_message_id:
+            raise RuntimeError("Supabase returned an invalid deleted message result.")
+
+        validated = {
+            "message_id": returned_message_id,
+            "deleted_at": self._timestamp(
+                result.get("deleted_at"), description="deleted timestamp"
+            ),
+        }
+        for field in (
+            "audio_storage_path",
+            "translated_audio_storage_path",
+            "translated_text_audio_storage_path",
+            "attachment_storage_path",
+        ):
+            validated[field] = self._private_storage_path(
+                result.get(field), expected_conversation_id
+            )
+        return validated
+
+    def add_message_reaction(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> dict | None:
+        """Add a reaction; return None when the unique reaction already exists."""
+        expected_conversation_id = self._uuid(
+            conversation_id, description="conversation ID"
+        )
+        expected_message_id = self._uuid(message_id, description="message ID")
+        rows = self._rows(
+            self._execute_action_rpc("nowv_add_message_reaction", {
+                    "p_user_id": user_id,
+                    "p_conversation_id": expected_conversation_id,
+                    "p_message_id": expected_message_id,
+                    "p_emoji": emoji,
+                }),
+            description="message reaction",
+        )
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RuntimeError("Supabase returned an invalid message reaction result.")
+        reaction = dict(rows[0])
+        reaction_id = self._uuid(
+            reaction.get("reaction_id"), description="reaction ID"
+        )
+        returned_conversation_id = self._uuid(
+            reaction.get("conversation_id"), description="reaction conversation ID"
+        )
+        returned_message_id = self._uuid(
+            reaction.get("message_id"), description="reaction message ID"
+        )
+        if (
+            returned_conversation_id != expected_conversation_id
+            or returned_message_id != expected_message_id
+            or reaction.get("user_id") != user_id
+            or reaction.get("emoji") != emoji
+        ):
+            raise RuntimeError("Supabase returned an invalid message reaction result.")
+        reaction["reaction_id"] = reaction_id
+        reaction["conversation_id"] = returned_conversation_id
+        reaction["message_id"] = returned_message_id
+        reaction["created_at"] = self._timestamp(
+            reaction.get("created_at"), description="reaction timestamp"
+        )
+        return reaction
+
+    def remove_message_reaction(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> bool:
+        """Remove only the caller's matching reaction through the RPC."""
+        expected_conversation_id = self._uuid(
+            conversation_id, description="conversation ID"
+        )
+        expected_message_id = self._uuid(message_id, description="message ID")
+        result = self._data(
+            self._execute_action_rpc("nowv_remove_message_reaction", {
+                    "p_user_id": user_id,
+                    "p_conversation_id": expected_conversation_id,
+                    "p_message_id": expected_message_id,
+                    "p_emoji": emoji,
+                })
+        )
+        if type(result) is not bool:
+            raise RuntimeError("Supabase returned an invalid reaction-removal result.")
+        return result
+
     def create_message(
         self,
         *,
         conversation_id: str,
         sender_id: str,
         body: str,
+        reply_to_message_id: str | None = None,
     ) -> dict:
         """Insert a message using the server-derived sender identity."""
+        payload = {
+            "conversation_id": conversation_id,
+            "sender_id": sender_id,
+            "body": body,
+        }
+        if reply_to_message_id is not None:
+            payload["reply_to_message_id"] = self._uuid(
+                reply_to_message_id, description="reply message ID"
+            )
         data = self._rows(
             self.client.table(self.MESSAGES_TABLE)
-            .insert({
-                "conversation_id": conversation_id,
-                "sender_id": sender_id,
-                "body": body,
-            })
+            .insert(payload)
             .select(self.MESSAGE_FIELDS)
             .execute(),
             description="created message",
@@ -380,6 +606,33 @@ class SupabaseMessagingRepository:
         )
         return message
 
+    def get_message_for_reply(
+        self, *, conversation_id: str, message_id: str
+    ) -> dict | None:
+        """Fetch a non-deleted message in the specified conversation."""
+        data = self._rows(
+            self.client.table(self.MESSAGES_TABLE)
+            .select(self.MESSAGE_FIELDS)
+            .eq("conversation_id", conversation_id)
+            .eq("message_id", message_id)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute(),
+            description="reply source message",
+        )
+        if not data:
+            return None
+        if len(data) != 1:
+            raise RuntimeError("Supabase returned an invalid reply source.")
+        message = data[0]
+        message["message_id"] = self._uuid(
+            message.get("message_id"), description="message ID"
+        )
+        message["conversation_id"] = self._uuid(
+            message.get("conversation_id"), description="conversation ID"
+        )
+        return message
+
     def get_text_message(
         self, *, conversation_id: str, message_id: str
     ) -> dict | None:
@@ -393,6 +646,7 @@ class SupabaseMessagingRepository:
             .eq("conversation_id", conversation_id)
             .eq("message_id", message_id)
             .eq("message_type", "text")
+            .is_("deleted_at", "null")
             .limit(1)
             .execute(),
             description="text message",
@@ -654,6 +908,7 @@ class SupabaseMessagingRepository:
             .eq("conversation_id", conversation_id)
             .eq("message_id", message_id)
             .eq("message_type", "attachment")
+            .is_("deleted_at", "null")
             .limit(1)
             .execute(),
             description="attachment message",
@@ -852,6 +1107,7 @@ class SupabaseMessagingRepository:
             .eq("conversation_id", conversation_id)
             .eq("message_id", message_id)
             .eq("message_type", "voice")
+            .is_("deleted_at", "null")
             .limit(1)
             .execute(),
             description="voice message",
@@ -1008,4 +1264,26 @@ class SupabaseMessagingRepository:
             .range(offset, offset + limit - 1)
             .execute(),
             description="message history",
+        )
+
+    def list_message_reply_previews(
+        self, *, conversation_id: str, message_ids: list[str]
+    ) -> list[dict]:
+        """Fetch visible reply targets in one conversation-scoped query."""
+        if not message_ids:
+            return []
+        normalized_ids = [
+            self._uuid(message_id, description="reply message ID")
+            for message_id in dict.fromkeys(message_ids)
+        ]
+        return self._rows(
+            self.client.table(self.MESSAGES_TABLE)
+            .select(
+                "message_id,conversation_id,sender_id,body,message_type"
+            )
+            .eq("conversation_id", conversation_id)
+            .in_("message_id", normalized_ids)
+            .is_("deleted_at", "null")
+            .execute(),
+            description="message reply previews",
         )

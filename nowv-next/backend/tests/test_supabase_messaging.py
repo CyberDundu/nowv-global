@@ -2,6 +2,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from postgrest.exceptions import APIError
+
+from app.repositories.messaging_errors import (
+    RepositoryInvalidInputError,
+    RepositoryRecordNotFoundError,
+)
 from app.repositories.supabase_messaging import (
     SupabaseMessagingRepository,
 )
@@ -33,6 +39,9 @@ class FakeQuery:
 
     def eq(self, *args, **kwargs):
         return self._record("eq", *args, **kwargs)
+
+    def is_(self, *args, **kwargs):
+        return self._record("is_", *args, **kwargs)
 
     def order(self, *args, **kwargs):
         return self._record("order", *args, **kwargs)
@@ -319,6 +328,78 @@ def test_create_message_inserts_supplied_server_sender():
     },)
 
 
+def test_create_message_persists_reply_message_id():
+    repository, client = make_repository()
+    reply_id = "2c864d20-51b7-4c6a-8d3e-9f1234567890"
+    client.table_responses["nowv_messages"] = [[
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "A reply",
+            "reply_to_message_id": reply_id,
+        }
+    ]]
+
+    result = repository.create_message(
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        body="A reply",
+        reply_to_message_id=reply_id,
+    )
+
+    assert result["reply_to_message_id"] == reply_id
+    _, query = client.table_calls[0]
+    assert methods(query, "insert")[0][1] == ({
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "A reply",
+        "reply_to_message_id": reply_id,
+    },)
+
+
+def test_get_message_for_reply_filters_conversation_and_deleted_messages():
+    repository, client = make_repository()
+    client.table_responses["nowv_messages"] = [[
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Original message",
+        }
+    ]]
+
+    result = repository.get_message_for_reply(
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    )
+
+    assert result["message_id"] == MESSAGE_ID
+    _, query = client.table_calls[0]
+    assert methods(query, "eq") == [
+        ("eq", ("conversation_id", CONVERSATION_ID), {}),
+        ("eq", ("message_id", MESSAGE_ID), {}),
+    ]
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {})
+    ]
+    assert methods(query, "limit") == [
+        ("limit", (1,), {})
+    ]
+
+
+def test_get_message_for_reply_returns_none_when_unavailable():
+    repository, client = make_repository()
+    client.table_responses["nowv_messages"] = [[]]
+
+    result = repository.get_message_for_reply(
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    )
+
+    assert result is None
+
+
 def test_create_message_rejects_missing_database_confirmation():
     repository, client = make_repository()
     client.table_responses["nowv_messages"] = [[]]
@@ -356,6 +437,80 @@ def test_list_messages_uses_descending_order_and_requested_page():
         ("order", ("message_id",), {"desc": True}),
     ]
     assert methods(query, "range")[0][1] == (20, 29)
+    assert methods(query, "is_") == []
+
+
+
+def test_list_message_reply_previews_filters_conversation_and_deleted():
+    repository, client = make_repository()
+    original_id = "44444444-4444-4444-8444-444444444444"
+    client.table_responses["nowv_messages"] = [[{
+        "message_id": original_id,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": OTHER_USER_ID,
+        "body": "Original message",
+        "message_type": "text",
+    }]]
+
+    result = repository.list_message_reply_previews(
+        conversation_id=CONVERSATION_ID,
+        message_ids=[original_id],
+    )
+
+    assert result[0]["message_id"] == original_id
+    _, query = client.table_calls[0]
+    assert methods(query, "select") == [
+        ("select", (
+            "message_id,conversation_id,sender_id,body,message_type",
+        ), {}),
+    ]
+    assert methods(query, "eq") == [
+        ("eq", ("conversation_id", CONVERSATION_ID), {}),
+    ]
+    assert methods(query, "in_") == [
+        ("in_", ("message_id", [original_id]), {}),
+    ]
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {}),
+    ]
+
+
+def test_list_message_reply_previews_skips_empty_id_list():
+    repository, client = make_repository()
+
+    assert repository.list_message_reply_previews(
+        conversation_id=CONVERSATION_ID,
+        message_ids=[],
+    ) == []
+    assert client.table_calls == []
+
+
+def test_get_text_message_excludes_soft_deleted_messages():
+    repository, client = make_repository()
+
+    assert repository.get_text_message(
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    ) is None
+
+    _, query = client.table_calls[0]
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {})
+    ]
+
+
+def test_get_voice_message_excludes_soft_deleted_messages():
+    repository, client = make_repository()
+
+    assert repository.get_voice_message(
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    ) is None
+
+    _, query = client.table_calls[0]
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {})
+    ]
 
 
 def test_repository_rejects_response_without_data():
@@ -691,6 +846,9 @@ def test_get_attachment_message_fetches_private_metadata():
     assert methods(query, "select")[0][1] == (
         repository.PRIVATE_ATTACHMENT_FIELDS,
     )
+    assert methods(query, "is_") == [
+        ("is_", ("deleted_at", "null"), {})
+    ]
 
 
 def test_get_attachment_message_rejects_unsafe_storage_path():
@@ -708,6 +866,230 @@ def test_get_attachment_message_rejects_unsafe_storage_path():
 
     with pytest.raises(RuntimeError, match="invalid attachment storage metadata"):
         repository.get_attachment_message(
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+        )
+
+
+
+def test_edit_text_message_calls_rpc_and_validates_result():
+    repository, client = make_repository()
+    edited_message = {
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "message_type": "text",
+        "body": "Updated text",
+        "edited_at": "2026-11-27T15:00:00+00:00",
+        "translated_text_audio_storage_path": f"{CONVERSATION_ID}/text-audio/old.wav",
+    }
+    client.rpc_responses["nowv_edit_text_message"] = {
+        "message": edited_message,
+        "previous_translated_text_audio_storage_path": (
+            f"{CONVERSATION_ID}/text-audio/old.wav"
+        ),
+    }
+
+    result = repository.edit_text_message(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        body="Updated text",
+    )
+
+    assert result["message"]["body"] == "Updated text"
+    assert result["message"]["edited_at"] == "2026-11-27T15:00:00+00:00"
+    assert "translated_text_audio_storage_path" not in result["message"]
+    assert result["previous_translated_text_audio_storage_path"] == (
+        f"{CONVERSATION_ID}/text-audio/old.wav"
+    )
+    assert client.rpc_calls == [(
+        "nowv_edit_text_message",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_message_id": MESSAGE_ID,
+            "p_body": "Updated text",
+        },
+    )]
+
+
+def test_edit_text_message_rejects_unsafe_previous_audio_path():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_edit_text_message"] = {
+        "message": {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "message_type": "text",
+            "body": "Updated text",
+            "edited_at": "2026-11-27T15:00:00+00:00",
+        },
+        "previous_translated_text_audio_storage_path": (
+            f"{CONVERSATION_ID}/../other-conversation/old.wav"
+        ),
+    }
+
+    with pytest.raises(RuntimeError, match="invalid private storage path"):
+        repository.edit_text_message(
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            body="Updated text",
+        )
+
+
+def test_delete_message_calls_rpc_and_validates_private_paths():
+    repository, client = make_repository()
+    deleted_at = "2026-11-27T15:05:00+00:00"
+    client.rpc_responses["nowv_delete_message"] = {
+        "message_id": MESSAGE_ID,
+        "deleted_at": deleted_at,
+        "audio_storage_path": f"{CONVERSATION_ID}/voice/original.wav",
+        "translated_audio_storage_path": f"{CONVERSATION_ID}/voice/translated.wav",
+        "translated_text_audio_storage_path": None,
+        "attachment_storage_path": f"{CONVERSATION_ID}/attachments/photo.jpg",
+    }
+
+    result = repository.delete_message(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+    )
+
+    assert result == {
+        "message_id": MESSAGE_ID,
+        "deleted_at": deleted_at,
+        "audio_storage_path": f"{CONVERSATION_ID}/voice/original.wav",
+        "translated_audio_storage_path": f"{CONVERSATION_ID}/voice/translated.wav",
+        "translated_text_audio_storage_path": None,
+        "attachment_storage_path": f"{CONVERSATION_ID}/attachments/photo.jpg",
+    }
+    assert client.rpc_calls == [(
+        "nowv_delete_message",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_message_id": MESSAGE_ID,
+        },
+    )]
+
+
+def test_delete_message_rejects_unsafe_storage_path():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_delete_message"] = {
+        "message_id": MESSAGE_ID,
+        "deleted_at": "2026-11-27T15:05:00+00:00",
+        "audio_storage_path": f"{CONVERSATION_ID}/../private/secret.wav",
+    }
+
+    with pytest.raises(RuntimeError, match="invalid private storage path"):
+        repository.delete_message(
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+        )
+
+
+def test_add_message_reaction_returns_validated_row():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_add_message_reaction"] = [{
+        "reaction_id": "d903895d-68e1-4a26-a603-95e6814f27f1",
+        "conversation_id": CONVERSATION_ID,
+        "message_id": MESSAGE_ID,
+        "user_id": USER_ID,
+        "emoji": "👍",
+        "created_at": "2026-11-27T15:10:00+00:00",
+    }]
+
+    result = repository.add_message_reaction(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        emoji="👍",
+    )
+
+    assert result["emoji"] == "👍"
+    assert result["user_id"] == USER_ID
+    assert client.rpc_calls == [(
+        "nowv_add_message_reaction",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_message_id": MESSAGE_ID,
+            "p_emoji": "👍",
+        },
+    )]
+
+
+def test_add_message_reaction_returns_none_when_duplicate():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_add_message_reaction"] = []
+
+    result = repository.add_message_reaction(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        emoji="👍",
+    )
+
+    assert result is None
+
+
+def test_remove_message_reaction_calls_rpc():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_remove_message_reaction"] = True
+
+    result = repository.remove_message_reaction(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        message_id=MESSAGE_ID,
+        emoji="👍",
+    )
+
+    assert result is True
+    assert client.rpc_calls == [(
+        "nowv_remove_message_reaction",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_message_id": MESSAGE_ID,
+            "p_emoji": "👍",
+        },
+    )]
+
+
+@pytest.mark.parametrize("response", [None, 1, "true"])
+def test_remove_message_reaction_rejects_malformed_result(response):
+    repository, client = make_repository()
+    client.rpc_responses["nowv_remove_message_reaction"] = response
+
+    with pytest.raises(RuntimeError, match="invalid reaction-removal result"):
+        repository.remove_message_reaction(
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            message_id=MESSAGE_ID,
+            emoji="👍",
+        )
+
+@pytest.mark.parametrize(
+    ("sqlstate", "expected_error"),
+    [
+        ("P0002", RepositoryRecordNotFoundError),
+        ("22023", RepositoryInvalidInputError),
+    ],
+)
+def test_action_rpc_maps_expected_postgres_errors(sqlstate, expected_error):
+    repository, client = make_repository()
+
+    class FailedQuery:
+        def execute(self):
+            raise APIError({"code": sqlstate, "message": "database error"})
+
+    client.rpc = lambda function_name, params: FailedQuery()
+    with pytest.raises(expected_error):
+        repository.delete_message(
+            user_id=USER_ID,
             conversation_id=CONVERSATION_ID,
             message_id=MESSAGE_ID,
         )

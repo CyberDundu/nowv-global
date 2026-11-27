@@ -7,6 +7,10 @@ from datetime import datetime
 from typing import Protocol
 from uuid import UUID
 
+from app.repositories.messaging_errors import (
+    RepositoryInvalidInputError,
+    RepositoryRecordNotFoundError,
+)
 from app.services.attachment_storage import (
     AttachmentStorageError,
     PrivateAttachmentStorage,
@@ -74,8 +78,12 @@ class MessagingRepository(Protocol):
         self, *, conversation_id: str, message_id: str
     ) -> dict | None: ...
     def create_message(
-        self, *, conversation_id: str, sender_id: str, body: str
+        self, *, conversation_id: str, sender_id: str, body: str,
+        reply_to_message_id: str | None = None
     ) -> dict: ...
+    def get_message_for_reply(
+        self, *, conversation_id: str, message_id: str
+    ) -> dict | None: ...
     def get_text_message(
         self, *, conversation_id: str, message_id: str
     ) -> dict | None: ...
@@ -112,8 +120,23 @@ class MessagingRepository(Protocol):
         self, *, conversation_id: str, message_id: str
     ) -> dict | None: ...
 
+    def edit_text_message(
+        self, *, user_id: str, conversation_id: str, message_id: str, body: str
+    ) -> dict: ...
+    def delete_message(
+        self, *, user_id: str, conversation_id: str, message_id: str
+    ) -> dict: ...
+    def add_message_reaction(
+        self, *, user_id: str, conversation_id: str, message_id: str, emoji: str
+    ) -> dict | None: ...
+    def remove_message_reaction(
+        self, *, user_id: str, conversation_id: str, message_id: str, emoji: str
+    ) -> bool: ...
     def list_messages(
         self, *, conversation_id: str, offset: int = 0, limit: int = 50
+    ) -> list[dict]: ...
+    def list_message_reply_previews(
+        self, *, conversation_id: str, message_ids: list[str]
     ) -> list[dict]: ...
     def list_incoming_messages(
         self,
@@ -195,6 +218,15 @@ class MessagingService:
             raise InvalidMessagingInputError(
                 "Invalid conversation."
             ) from None
+
+    @staticmethod
+    def _normalize_message_id(message_id: str) -> str:
+        if not isinstance(message_id, str):
+            raise InvalidMessagingInputError("Invalid message.")
+        try:
+            return str(UUID(message_id))
+        except ValueError:
+            raise InvalidMessagingInputError("Invalid message.") from None
 
     def search_users(
         self,
@@ -339,9 +371,15 @@ class MessagingService:
         conversation_id: str,
         body: str,
         source_language: str | None = None,
+        reply_to_message_id: str | None = None,
     ) -> dict:
         normalized_conversation_id = self._normalize_conversation_id(
             conversation_id
+        )
+        normalized_reply_id = (
+            self._normalize_message_id(reply_to_message_id)
+            if reply_to_message_id is not None
+            else None
         )
 
         if not isinstance(body, str):
@@ -363,11 +401,22 @@ class MessagingService:
         ):
             raise ConversationNotFoundError
 
+        if normalized_reply_id is not None:
+            replied_to = self.repository.get_message_for_reply(
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_reply_id,
+            )
+            if replied_to is None:
+                raise InvalidMessagingInputError(
+                    "The message you're replying to is unavailable."
+                )
+
         # Persist the original before attempting translation.
         message = self.repository.create_message(
             conversation_id=normalized_conversation_id,
             sender_id=current_user_id,
             body=normalized_body,
+            reply_to_message_id=normalized_reply_id,
         )
         return self._translate_text_after_save(
             message=message,
@@ -986,6 +1035,185 @@ class MessagingService:
             ) from exc
         return content, "audio/wav"
 
+    @staticmethod
+    def _validate_reaction_emoji(emoji: str) -> str:
+        if (
+            not isinstance(emoji, str)
+            or emoji != emoji.strip()
+            or not 1 <= len(emoji) <= 16
+        ):
+            raise InvalidMessagingInputError("Choose a valid emoji reaction.")
+        return emoji
+
+    def _cleanup_message_storage(self, result: dict) -> None:
+        """Best-effort removal of private objects after a committed DB action."""
+        attachment_path = result.get("attachment_storage_path")
+        if attachment_path is not None:
+            try:
+                self.attachment_storage.delete(attachment_path)
+            except AttachmentStorageError:
+                logger.warning(
+                    "Private attachment cleanup failed after message deletion."
+                )
+
+        voice_paths = {
+            result.get("audio_storage_path"),
+            result.get("translated_audio_storage_path"),
+            result.get("translated_text_audio_storage_path"),
+        }
+        voice_paths.discard(None)
+        for storage_path in voice_paths:
+            try:
+                self.voice_storage.delete(storage_path)
+            except VoiceStorageError:
+                logger.warning(
+                    "Private voice-audio cleanup failed after a message action."
+                )
+
+    def edit_text_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+        body: str,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_message_id = self._normalize_message_id(message_id)
+        if not isinstance(body, str):
+            raise InvalidMessagingInputError("Enter a message.")
+        normalized_body = body.strip()
+        if not MESSAGE_MIN_LENGTH <= len(normalized_body) <= MESSAGE_MAX_LENGTH:
+            raise InvalidMessagingInputError(
+                "Messages must contain 1–4000 characters."
+            )
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        try:
+            result = self.repository.edit_text_message(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+                body=normalized_body,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid message edit.") from exc
+        previous_audio_path = result.get(
+            "previous_translated_text_audio_storage_path"
+        )
+        if previous_audio_path is not None:
+            try:
+                self.voice_storage.delete(previous_audio_path)
+            except VoiceStorageError:
+                # The edit is already committed; stale cache cleanup must not
+                # make the client believe the edit failed.
+                logger.warning(
+                    "Obsolete translated text audio cleanup failed after message edit."
+                )
+        return result["message"]
+
+    def delete_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_message_id = self._normalize_message_id(message_id)
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        try:
+            result = self.repository.delete_message(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid message deletion.") from exc
+        self._cleanup_message_storage(result)
+        # Never expose internal storage paths to the API caller.
+        return {
+            "message_id": result["message_id"],
+            "deleted_at": result["deleted_at"],
+        }
+
+    def add_message_reaction(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> dict | None:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_message_id = self._normalize_message_id(message_id)
+        normalized_emoji = self._validate_reaction_emoji(emoji)
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+        try:
+            return self.repository.add_message_reaction(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+                emoji=normalized_emoji,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid message reaction.") from exc
+
+    def remove_message_reaction(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+        emoji: str,
+    ) -> bool:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_message_id = self._normalize_message_id(message_id)
+        normalized_emoji = self._validate_reaction_emoji(emoji)
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+        try:
+            return self.repository.remove_message_reaction(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+                emoji=normalized_emoji,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid message reaction.") from exc
+
     def list_messages(
         self,
         *,
@@ -1019,7 +1247,56 @@ class MessagingService:
             offset=offset,
             limit=limit,
         )
-        return list(reversed(messages))
+
+        reply_ids = list(dict.fromkeys(
+            message["reply_to_message_id"]
+            for message in messages
+            if (
+                message.get("deleted_at") is None
+                and message.get("reply_to_message_id") is not None
+            )
+        ))
+        reply_sources = {}
+        if reply_ids:
+            reply_sources = {
+                item["message_id"]: item
+                for item in self.repository.list_message_reply_previews(
+                    conversation_id=normalized_conversation_id,
+                    message_ids=reply_ids,
+                )
+            }
+
+        chronological = []
+        for message in reversed(messages):
+            if message.get("deleted_at") is not None:
+                # Keep the timeline entry, but do not disclose deleted content,
+                # translations, transcripts, or attachment metadata.
+                chronological.append({
+                    "message_id": message.get("message_id"),
+                    "conversation_id": message.get("conversation_id"),
+                    "sender_id": message.get("sender_id"),
+                    "body": "This message was deleted",
+                    "created_at": message.get("created_at"),
+                    "message_type": "text",
+                    "deleted_at": message.get("deleted_at"),
+                })
+            else:
+                result = dict(message)
+                reply_id = result.get("reply_to_message_id")
+                if reply_id is not None:
+                    original = reply_sources.get(reply_id)
+                    if original is None:
+                        result["reply_preview"] = {"available": False}
+                    else:
+                        result["reply_preview"] = {
+                            "available": True,
+                            "message_id": original["message_id"],
+                            "sender_id": original["sender_id"],
+                            "body": original.get("body"),
+                            "message_type": original["message_type"],
+                        }
+                chronological.append(result)
+        return chronological
 
     def list_incoming_messages(
         self,

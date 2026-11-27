@@ -25,6 +25,7 @@ from app.core.supabase import create_supabase_client
 from app.main import app
 from app.repositories.supabase_auth import SupabaseAuthRepository
 from app.repositories.supabase_messaging import SupabaseMessagingRepository
+from app.repositories.messaging_errors import RepositoryRecordNotFoundError
 from app.services.email_verification import EmailVerificationService
 from app.services.voice_storage import PrivateVoiceStorage
 from app.services.attachment_storage import PrivateAttachmentStorage
@@ -436,6 +437,94 @@ def test_private_messaging_round_trip_and_membership_enforcement(tmp_path):
             assert translated_text["translated_text"] == "Sannu daga mai amfani A"
             assert translated_text["source_language"] == "Hausa"
             assert translated_text["target_language"] == "Mandarin Chinese"
+
+            # Exercise real edit, ownership checks, reactions, and soft deletion.
+            edited_message = messaging_repository.edit_text_message(
+                user_id=id_a,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                body="Edited by user A",
+            )
+            assert edited_message["message"]["body"] == "Edited by user A"
+            assert edited_message["message"]["edited_at"]
+            assert edited_message["message"]["translated_text"] is None
+
+            with pytest.raises(RepositoryRecordNotFoundError):
+                messaging_repository.edit_text_message(
+                    user_id=id_b,
+                    conversation_id=conversation_id,
+                    message_id=sent_a.json()["message"]["message_id"],
+                    body="Unauthorized edit",
+                )
+
+            reaction_a = messaging_repository.add_message_reaction(
+                user_id=id_a,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="❤️",
+            )
+            reaction_b = messaging_repository.add_message_reaction(
+                user_id=id_b,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="👍",
+            )
+            assert reaction_a is not None
+            assert reaction_b is not None
+            assert messaging_repository.add_message_reaction(
+                user_id=id_b,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="👍",
+            ) is None
+            assert messaging_repository.remove_message_reaction(
+                user_id=id_b,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="👍",
+            ) is True
+            assert messaging_repository.remove_message_reaction(
+                user_id=id_b,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="❤️",
+            ) is False
+            assert messaging_repository.remove_message_reaction(
+                user_id=id_a,
+                conversation_id=conversation_id,
+                message_id=sent_a.json()["message"]["message_id"],
+                emoji="❤️",
+            ) is True
+
+            with pytest.raises(RepositoryRecordNotFoundError):
+                messaging_repository.delete_message(
+                    user_id=id_a,
+                    conversation_id=conversation_id,
+                    message_id=sent_b.json()["message"]["message_id"],
+                )
+
+            deleted_message = messaging_repository.delete_message(
+                user_id=id_b,
+                conversation_id=conversation_id,
+                message_id=sent_b.json()["message"]["message_id"],
+            )
+            assert deleted_message["message_id"] == (
+                sent_b.json()["message"]["message_id"]
+            )
+            assert deleted_message["deleted_at"]
+
+            deleted_history = client_a.get(
+                f"/api/v1/messaging/conversations/{conversation_id}/messages"
+            )
+            assert deleted_history.status_code == 200, deleted_history.text
+            deleted_item = next(
+                message
+                for message in deleted_history.json()["messages"]
+                if message["message_id"] == sent_b.json()["message"]["message_id"]
+            )
+            assert deleted_item["body"] == "This message was deleted"
+            assert deleted_item["deleted_at"]
+
 
             # Exercise the real attachment upload and download API against
             # Supabase, using an isolated private filesystem directory.

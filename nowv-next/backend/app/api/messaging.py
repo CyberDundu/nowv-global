@@ -14,6 +14,8 @@ from app.api.dependencies import (
 )
 from app.api.schemas import (
     CreateDirectConversationRequest,
+    EditMessageRequest,
+    MessageReactionRequest,
     SendMessageRequest,
 )
 from app.services.messaging import (
@@ -130,6 +132,8 @@ def send_message(
             body=payload.body,
             **({"source_language": payload.source_language}
                if payload.source_language is not None else {}),
+            **({"reply_to_message_id": payload.reply_to_message_id}
+               if payload.reply_to_message_id is not None else {}),
         )
     except InvalidMessagingInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -419,6 +423,129 @@ def get_translated_voice_audio(
             "Content-Disposition": "inline",
         },
     )
+
+
+@router.patch(
+    "/conversations/{conversation_id}/messages/{message_id}"
+)
+def edit_text_message(
+    conversation_id: str,
+    message_id: str,
+    payload: EditMessageRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        message = messaging.edit_text_message(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            body=payload.body,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Message not found."
+        ) from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Message editing is temporarily unavailable."
+        ) from exc
+    return {"message": message}
+
+
+@router.delete(
+    "/conversations/{conversation_id}/messages/{message_id}"
+)
+def delete_message(
+    conversation_id: str,
+    message_id: str,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        result = messaging.delete_message(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Message not found."
+        ) from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Message deletion is temporarily unavailable."
+        ) from exc
+    return {"message": result}
+
+
+@router.post(
+    "/conversations/{conversation_id}/messages/{message_id}/reactions"
+)
+def add_message_reaction(
+    conversation_id: str,
+    message_id: str,
+    payload: MessageReactionRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        reaction = messaging.add_message_reaction(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            emoji=payload.emoji,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Message not found."
+        ) from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Reaction update is temporarily unavailable."
+        ) from exc
+    # A duplicate reaction is idempotent; the repository returns None.
+    return {"reaction": reaction}
+
+
+@router.delete(
+    "/conversations/{conversation_id}/messages/{message_id}/reactions"
+)
+def remove_message_reaction(
+    conversation_id: str,
+    message_id: str,
+    payload: MessageReactionRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        removed = messaging.remove_message_reaction(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            emoji=payload.emoji,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Message not found."
+        ) from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="Reaction update is temporarily unavailable."
+        ) from exc
+    return {"removed": removed}
 
 
 @router.get("/conversations/{conversation_id}/messages")
