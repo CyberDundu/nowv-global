@@ -120,7 +120,6 @@ def list_incoming_messages(
 def send_message(
     conversation_id: str,
     payload: SendMessageRequest,
-    background_tasks: BackgroundTasks,
     _: None = Depends(require_trusted_origin),
     session=Depends(get_current_session),
     messaging: MessagingService = Depends(get_messaging_service),
@@ -147,16 +146,6 @@ def send_message(
             detail="Conversation not found.",
         ) from None
 
-    prepare_audio = getattr(
-        messaging, "prepare_translated_text_audio", None
-    )
-    if message.get("translated_text") and callable(prepare_audio):
-        background_tasks.add_task(
-            prepare_audio,
-            current_user_id=session.user_id,
-            conversation_id=conversation_id,
-            message_id=message["message_id"],
-        )
 
     return {"message": message}
 
@@ -261,6 +250,7 @@ def get_attachment(
 )
 async def upload_voice_message(
     conversation_id: str,
+    background_tasks: BackgroundTasks,
     audio: UploadFile = File(...),
     duration_ms: int = Form(..., ge=1, le=180000),
     source_language: str | None = Form(
@@ -308,6 +298,15 @@ async def upload_voice_message(
             status_code=503, detail="Voice messaging is temporarily unavailable."
         ) from exc
 
+    background_tasks.add_task(
+        messaging.transcribe_voice_message_after_save,
+        message=message,
+        conversation_id=conversation_id,
+        sender_id=session.user_id,
+        source_language=source_language,
+        mime_type=mime_type,
+        content=content,
+    )
     return {"message": message}
 
 

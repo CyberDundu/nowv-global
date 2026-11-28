@@ -25,7 +25,11 @@ class FakeVoiceStorage:
             "mime_type": mime_type,
             "content": content,
         })
-        extension = "wav" if mime_type == "audio/wav" else "webm"
+        extension = {
+            "audio/wav": "wav",
+            "audio/mpeg": "mp3",
+            "audio/webm": "webm",
+        }.get(mime_type, "bin")
         return f"{conversation_id}/voice-note.{extension}"
 
     def read(self, storage_path):
@@ -81,7 +85,7 @@ class FakeVoiceRepository:
             "duration_ms": duration_ms,
         })
         self.created_message = {
-            "message_id": "message-voice-0001",
+            "message_id": MESSAGE_ID,
             "conversation_id": conversation_id,
             "sender_id": sender_id,
             "body": "Voice message",
@@ -173,6 +177,20 @@ class FakeVoiceTranslator:
         return self.speech_audio
 
 
+
+class FakeSpeechService:
+    def __init__(self, audio=b"generated mp3 audio", error=None):
+        self.audio = audio
+        self.error = error
+        self.calls = []
+
+    def synthesize(self, text, language):
+        self.calls.append((text, language))
+        if self.error:
+            raise self.error
+        return self.audio
+
+
 def make_service(*, is_member=True, translator=None):
     repository = FakeVoiceRepository(is_member=is_member)
     storage = FakeVoiceStorage()
@@ -186,7 +204,7 @@ def make_service(*, is_member=True, translator=None):
 
 
 def send_voice(service, *, source_language=None):
-    return service.send_voice_message(
+    message = service.send_voice_message(
         current_user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         mime_type="audio/webm",
@@ -194,6 +212,34 @@ def send_voice(service, *, source_language=None):
         content=AUDIO,
         source_language=source_language,
     )
+    return service.transcribe_voice_message_after_save(
+        message=message,
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        source_language=source_language,
+        mime_type="audio/webm",
+        content=AUDIO,
+    )
+
+
+def test_voice_upload_returns_before_transcription():
+    service, repository, storage, translator = make_service()
+
+    result = service.send_voice_message(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        mime_type="audio/webm",
+        duration_ms=4200,
+        content=AUDIO,
+    )
+
+    assert result["message_type"] == "voice"
+    assert result["body"] == "Voice message"
+    assert "transcription" not in result
+    assert "translated_text" not in result
+    assert len(repository.create_calls) == 1
+    assert storage.save_calls[0]["content"] == AUDIO
+    assert translator.calls == []
 
 
 def test_voice_message_is_transcribed_and_translated_for_recipient():
@@ -267,7 +313,8 @@ def test_non_member_cannot_upload_or_trigger_voice_translation():
 
 
 
-def test_translated_voice_audio_is_generated_and_playable():
+
+def test_translated_voice_text_uses_device_speech_without_synthesis():
     translator = FakeVoiceTranslator(speech_audio=VALID_WAV)
     service, repository, storage, translator = make_service(
         translator=translator
@@ -275,11 +322,42 @@ def test_translated_voice_audio_is_generated_and_playable():
 
     result = send_voice(service)
 
-    assert translator.speech_calls == [("你好，你好吗？", "Mandarin Chinese")]
-    assert storage.save_calls[-1]["mime_type"] == "audio/wav"
-    assert storage.save_calls[-1]["content"] == VALID_WAV
-    assert repository.created_message["translated_audio_available"] is True
-    assert result["translated_audio_available"] is True
+    assert result["message_type"] == "voice"
+    assert result["transcription"] == "Hello, how are you?"
+    assert result["translated_text"] == "你好，你好吗？"
+    assert translator.speech_calls == []
+    assert len(storage.save_calls) == 1
+    assert storage.save_calls[0]["content"] == AUDIO
+    assert not repository.created_message.get("translated_audio_available")
+    assert not result.get("translated_audio_available")
+    assert storage.read_calls == []
+
+
+def test_voice_translation_does_not_depend_on_speech_synthesis():
+    translator = FakeVoiceTranslator(
+        speech_error=RuntimeError("TTS unavailable")
+    )
+    service, repository, storage, translator = make_service(
+        translator=translator
+    )
+
+    result = send_voice(service)
+
+    assert result["translated_text"] == "你好，你好吗？"
+    assert result["transcription"] == "Hello, how are you?"
+    assert translator.speech_calls == []
+    assert not repository.created_message.get("translated_audio_available")
+    assert len(storage.save_calls) == 1
+    assert storage.save_calls[0]["mime_type"] == "audio/webm"
+
+
+def test_translated_voice_audio_generates_and_caches_mp3_on_first_playback():
+    service, repository, storage, _ = make_service()
+    speech = FakeSpeechService(audio=b"translated voice mp3")
+    service.speech_service = speech
+    storage.audio_content = b"translated voice mp3"
+
+    send_voice(service)
 
     content, mime_type = service.get_translated_voice_audio(
         current_user_id=USER_ID,
@@ -287,26 +365,17 @@ def test_translated_voice_audio_is_generated_and_playable():
         message_id=MESSAGE_ID,
     )
 
-    assert content == VALID_WAV
-    assert mime_type == "audio/wav"
-    assert storage.read_calls == [repository.created_message[
-        "translated_audio_storage_path"
-    ]]
+    assert content == b"translated voice mp3"
+    assert mime_type == "audio/mpeg"
+    assert speech.calls == [("你好，你好吗？", "Mandarin Chinese")]
+    assert storage.save_calls[-1] == {
+        "conversation_id": CONVERSATION_ID,
+        "mime_type": "audio/mpeg",
+        "content": b"translated voice mp3",
+    }
+    assert repository.created_message["translated_audio_available"] is True
+    assert repository.created_message["translated_audio_mime_type"] == "audio/mpeg"
 
-
-def test_tts_failure_does_not_break_voice_translation():
-    translator = FakeVoiceTranslator(
-        speech_error=RuntimeError("TTS unavailable")
-    )
-    service, repository, storage, _ = make_service(translator=translator)
-
-    result = send_voice(service)
-
-    assert result["translated_text"] == "你好，你好吗？"
-    assert result["transcription"] == "Hello, how are you?"
-    assert not repository.created_message.get("translated_audio_available")
-    assert len(storage.save_calls) == 1
-    assert storage.save_calls[0]["mime_type"] == "audio/webm"
 
 
 def test_non_member_cannot_play_translated_voice_audio():
@@ -374,7 +443,7 @@ class FakeTextAudioRepository(FakeVoiceRepository):
         ("Arabic", "مرحبا"),
     ],
 )
-def test_translated_text_audio_is_prepared_and_reused(
+def test_translated_text_audio_generates_and_caches_mp3(
     language, translated_text
 ):
     repository = FakeTextAudioRepository(
@@ -382,37 +451,35 @@ def test_translated_text_audio_is_prepared_and_reused(
         translated_text=translated_text,
     )
     storage = FakeVoiceStorage()
-    translator = FakeVoiceTranslator(speech_audio=VALID_WAV)
+    storage.audio_content = b"generated mp3 audio"
+    translator = FakeVoiceTranslator()
+    speech = FakeSpeechService()
+
     service = MessagingService(
         repository,
         voice_storage=storage,
         translation_service=translator,
+        speech_service=speech,
     )
 
-    service.prepare_translated_text_audio(
+    content, mime_type = service.get_translated_text_audio(
         current_user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         message_id=MESSAGE_ID,
     )
 
-    first_audio = service.get_translated_text_audio(
-        current_user_id=USER_ID,
-        conversation_id=CONVERSATION_ID,
-        message_id=MESSAGE_ID,
-    )
-    second_audio = service.get_translated_text_audio(
-        current_user_id=USER_ID,
-        conversation_id=CONVERSATION_ID,
-        message_id=MESSAGE_ID,
-    )
-
-    assert first_audio == (VALID_WAV, "audio/wav")
-    assert second_audio == first_audio
-    assert translator.speech_calls == [(translated_text, language)]
-    assert len(storage.save_calls) == 1
-    assert len(repository.text_audio_update_calls) == 1
-    assert len(storage.read_calls) == 2
+    assert content == b"generated mp3 audio"
+    assert mime_type == "audio/mpeg"
+    assert speech.calls == [(translated_text, language)]
+    assert storage.save_calls == [{
+        "conversation_id": CONVERSATION_ID,
+        "mime_type": "audio/mpeg",
+        "content": b"generated mp3 audio",
+    }]
+    assert repository.text_audio_update_calls[0]["mime_type"] == "audio/mpeg"
     assert repository.text_message["translated_text_audio_available"] is True
+    assert translator.speech_calls == []
+
 
 
 def test_non_member_cannot_prepare_or_play_translated_text_audio():

@@ -43,7 +43,7 @@ type ChatMessage = {
   source_language?: string | null
   target_language?: string | null
   translated_audio_available?: boolean
-  upload_status?: 'uploading' | 'failed'
+  upload_status?: 'uploading' | 'failed' | 'cancelled'
   local_audio_url?: string
   reply_preview?: {
     available: boolean
@@ -240,7 +240,15 @@ function MessagingWorkspace({
   const recordingStartedAtRef = useRef<number>(0)
   const recordingLimitRef = useRef<number | null>(null)
   const pendingVoiceUploadsRef = useRef(new Map<string, PendingVoiceUpload>())
-  const translatedTextAudioRef = useRef<HTMLAudioElement | null>(null)
+  const voiceUploadControllerRef = useRef<{
+    messageId: string
+    controller: AbortController
+  } | null>(null)
+  const translationAudioRef = useRef<{
+    audio: HTMLAudioElement | null
+    objectUrl: string | null
+    controller: AbortController | null
+  }>({ audio: null, objectUrl: null, controller: null })
   const messageLongPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
@@ -284,9 +292,17 @@ function MessagingWorkspace({
       })
       pendingVoiceUploads.clear()
 
-      if ('speechSynthesis' in window) {
-        window.speechSynthesis.cancel()
+      voiceUploadControllerRef.current?.controller.abort()
+      voiceUploadControllerRef.current = null
+      const translationPlayback = translationAudioRef.current
+      translationPlayback.controller?.abort()
+      translationPlayback.audio?.pause()
+      if (translationPlayback.objectUrl) {
+        URL.revokeObjectURL(translationPlayback.objectUrl)
       }
+      translationPlayback.audio = null
+      translationPlayback.objectUrl = null
+      translationPlayback.controller = null
     }
   }, [])
 
@@ -978,54 +994,115 @@ function MessagingWorkspace({
     }
   }
 
-  function speakTranslation(message: ChatMessage) {
+  async function speakTranslation(message: ChatMessage) {
     if (!message.translated_text?.trim()) return
 
-    if (message.message_id.startsWith('local-')) {
-      setError('Wait until this message has been sent before playing its translation.')
-      return
+    const previous = translationAudioRef.current
+    previous.controller?.abort()
+    previous.audio?.pause()
+    if (previous.objectUrl) URL.revokeObjectURL(previous.objectUrl)
+
+    const controller = new AbortController()
+    translationAudioRef.current = {
+      audio: null,
+      objectUrl: null,
+      controller,
     }
-
-    const audioUrl =
-      `/api/v1/messaging/conversations/${message.conversation_id}` +
-      `/messages/${message.message_id}/translated-text-audio`
-
-    const previousAudio = translatedTextAudioRef.current
-    if (previousAudio) {
-      previousAudio.pause()
-      previousAudio.currentTime = 0
-    }
-
     setError('')
 
-    const audio = new Audio(audioUrl)
-    audio.preload = 'auto'
-    translatedTextAudioRef.current = audio
+    const audioPath =
+      message.message_type === 'voice'
+        ? 'translated-audio'
+        : message.message_type === 'text'
+          ? 'translated-text-audio'
+          : null
+    if (!audioPath) return
+    const endpoint =
+      `/api/v1/messaging/conversations/${message.conversation_id}` +
+      `/messages/${message.message_id}/${audioPath}`
 
-    audio.onended = () => {
-      if (translatedTextAudioRef.current === audio) {
-        translatedTextAudioRef.current = null
+    try {
+      const response = await fetch(endpoint, {
+        credentials: 'include',
+        signal: controller.signal,
+      })
+
+      if (!response.ok) {
+        const data: unknown = await response.json().catch(() => null)
+        throw new Error(apiError(data, 'Unable to load translation audio.'))
+      }
+
+      const audioBlob = await response.blob()
+      if (controller.signal.aborted) return
+      if (!audioBlob.size) {
+        throw new Error('The translation audio is empty.')
+      }
+
+      const objectUrl = URL.createObjectURL(audioBlob)
+      const audio = new Audio(objectUrl)
+      translationAudioRef.current = {
+        audio,
+        objectUrl,
+        controller,
+      }
+
+      const releasePlayback = () => {
+        const current = translationAudioRef.current
+        if (current.audio !== audio) return
+        audio.pause()
+        URL.revokeObjectURL(objectUrl)
+        translationAudioRef.current = {
+          audio: null,
+          objectUrl: null,
+          controller: null,
+        }
+      }
+
+      audio.addEventListener('ended', releasePlayback, { once: true })
+      audio.addEventListener('error', releasePlayback, { once: true })
+
+      try {
+        await audio.play()
+      } catch {
+        releasePlayback()
+        throw new Error('Unable to play the translated audio on this device.')
+      }
+    } catch (cause) {
+      if (controller.signal.aborted) return
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'Unable to play this translation. Please try again.'
+      )
+      const current = translationAudioRef.current
+      if (current.controller === controller) {
+        current.audio?.pause()
+        if (current.objectUrl) URL.revokeObjectURL(current.objectUrl)
+        translationAudioRef.current = {
+          audio: null,
+          objectUrl: null,
+          controller: null,
+        }
       }
     }
+  }
 
-    audio.onerror = () => {
-      if (translatedTextAudioRef.current === audio) {
-        translatedTextAudioRef.current = null
-      }
-      setError('Unable to load translated audio. Please try again.')
+  function cancelVoiceUpload(localMessageId: string) {
+    const active = voiceUploadControllerRef.current
+    if (active?.messageId === localMessageId) {
+      active.controller.abort()
     }
-
-    void audio.play().catch(() => {
-      if (translatedTextAudioRef.current === audio) {
-        translatedTextAudioRef.current = null
-      }
-      setError('Unable to play translated audio. Please try again.')
-    })
   }
 
   async function uploadVoiceMessage(localMessageId: string) {
     const pending = pendingVoiceUploadsRef.current.get(localMessageId)
     if (!pending || voiceSending) return
+
+    const controller = new AbortController()
+    voiceUploadControllerRef.current = {
+      messageId: localMessageId,
+      controller,
+    }
 
     pending.message = {
       ...pending.message,
@@ -1060,7 +1137,7 @@ function MessagingWorkspace({
 
       const data = await apiRequest<{ message: ChatMessage }>(
         `/api/v1/messaging/conversations/${pending.conversationId}/voice`,
-        { method: 'POST', body: form }
+        { method: 'POST', body: form, signal: controller.signal }
       )
 
       pendingVoiceUploadsRef.current.delete(localMessageId)
@@ -1095,7 +1172,7 @@ function MessagingWorkspace({
       if (retained) {
         retained.message = {
           ...retained.message,
-          upload_status: 'failed',
+          upload_status: controller.signal.aborted ? 'cancelled' : 'failed',
         }
 
         setMessages((current) =>
@@ -1105,10 +1182,15 @@ function MessagingWorkspace({
         )
       }
 
-      setError(
-        err instanceof Error ? err.message : 'Unable to send voice message.'
-      )
+      if (!controller.signal.aborted) {
+        setError(
+          err instanceof Error ? err.message : 'Unable to send voice message.'
+        )
+      }
     } finally {
+      if (voiceUploadControllerRef.current?.controller === controller) {
+        voiceUploadControllerRef.current = null
+      }
       setVoiceSending(false)
     }
   }
@@ -1957,13 +2039,29 @@ function MessagingWorkspace({
                               className="mb-3 h-10 w-full"
                             />
                             {message.upload_status === 'uploading' && (
-                              <p role="status" className="mb-2 text-xs opacity-70">
-                                Uploading…
-                              </p>
-                            )}
-                            {message.upload_status === 'failed' && (
                               <div className="mb-2 flex items-center gap-3 text-xs">
-                                <span className="text-red-400">Upload failed</span>
+                                <p role="status" className="opacity-70">
+                                  Uploading…
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => cancelVoiceUpload(message.message_id)}
+                                  className={`font-semibold underline underline-offset-2 ${
+                                    isMine ? 'text-white' : 'text-[#D85F12]'
+                                  }`}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+                            {(message.upload_status === 'failed' ||
+                              message.upload_status === 'cancelled') && (
+                              <div className="mb-2 flex items-center gap-3 text-xs">
+                                <span className="text-red-400">
+                                  {message.upload_status === 'cancelled'
+                                    ? 'Upload cancelled'
+                                    : 'Upload failed'}
+                                </span>
                                 <button
                                   type="button"
                                   onClick={() => void uploadVoiceMessage(message.message_id)}

@@ -38,7 +38,8 @@ class SupabaseMessagingRepository:
     )
     PRIVATE_VOICE_FIELDS = (
         "message_id,conversation_id,audio_storage_path,audio_mime_type,"
-        "translated_audio_storage_path,translated_audio_mime_type,message_type"
+        "translated_audio_storage_path,translated_audio_mime_type,"
+        "translated_text,target_language,message_type"
     )
     PRIVATE_ATTACHMENT_FIELDS = (
         "message_id,conversation_id,attachment_storage_path,"
@@ -707,7 +708,7 @@ class SupabaseMessagingRepository:
                 not isinstance(audio_path, str)
                 or not audio_path.startswith(f"{message['conversation_id']}/")
                 or ".." in audio_path.split("/")
-                or audio_mime != "audio/wav"
+                or audio_mime not in ("audio/wav", "audio/mpeg")
             ):
                 raise RuntimeError("Supabase returned invalid text audio metadata.")
         elif audio_path is not None or audio_mime is not None:
@@ -728,7 +729,7 @@ class SupabaseMessagingRepository:
             not isinstance(storage_path, str)
             or not storage_path.startswith(f"{conversation_id}/")
             or ".." in storage_path.split("/")
-            or mime_type != "audio/wav"
+            or mime_type not in ("audio/wav", "audio/mpeg")
         ):
             raise ValueError("Invalid translated text audio metadata.")
 
@@ -1105,7 +1106,7 @@ class SupabaseMessagingRepository:
             f"{conversation_id}/"
         ):
             raise ValueError("Invalid translated audio storage path.")
-        if mime_type != "audio/wav":
+        if mime_type not in ("audio/wav", "audio/mpeg"):
             raise ValueError("Unsupported translated audio format.")
 
         data = self._rows(
@@ -1173,7 +1174,7 @@ class SupabaseMessagingRepository:
                 or not translated_path.startswith(
                     f"{message['conversation_id']}/"
                 )
-                or translated_mime != "audio/wav"
+                or translated_mime not in ("audio/wav", "audio/mpeg")
             ):
                 raise RuntimeError(
                     "Supabase returned invalid translated audio metadata."

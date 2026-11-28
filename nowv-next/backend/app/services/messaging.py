@@ -162,11 +162,13 @@ class MessagingService:
         voice_storage: PrivateVoiceStorage | None = None,
         translation_service=None,
         attachment_storage: PrivateAttachmentStorage | None = None,
+        speech_service=None,
     ) -> None:
         self.repository = repository
         self.voice_storage = voice_storage or PrivateVoiceStorage()
         self.translation_service = translation_service
         self.attachment_storage = attachment_storage or PrivateAttachmentStorage()
+        self.speech_service = speech_service
 
     @staticmethod
     def _public_profile(user: dict) -> dict:
@@ -757,54 +759,32 @@ class MessagingService:
                 target_language=target,
             )
 
-            # Speech playback is optional. Translation remains available even
-            # if synthesis, private storage, or metadata persistence fails.
-            synthesize = getattr(
-                self.translation_service, "synthesize_speech", None
-            )
-            if translated and callable(synthesize):
-                translated_audio_path = None
-                try:
-                    audio_bytes = synthesize(translated, target)
-                    if (
-                        not isinstance(audio_bytes, bytes)
-                        or not 44 <= len(audio_bytes) <= 10 * 1024 * 1024
-                        or audio_bytes[:4] != b"RIFF"
-                        or audio_bytes[8:12] != b"WAVE"
-                    ):
-                        raise ValueError("Gemini returned invalid WAV audio.")
-
-                    translated_audio_path = self.voice_storage.save(
-                        conversation_id=conversation_id,
-                        mime_type="audio/wav",
-                        content=audio_bytes,
-                    )
-                    enriched_message = (
-                        self.repository.update_voice_message_translated_audio(
-                            conversation_id=conversation_id,
-                            message_id=message["message_id"],
-                            storage_path=translated_audio_path,
-                            mime_type="audio/wav",
-                        )
-                    )
-                except Exception:
-                    if translated_audio_path is not None:
-                        try:
-                            self.voice_storage.delete(translated_audio_path)
-                        except Exception:
-                            logger.exception(
-                                "Could not clean up translated voice audio."
-                            )
-                    logger.exception(
-                        "Optional translated voice synthesis failed."
-                    )
-
             return enriched_message
         except Exception:
             # Audio and its message row are already saved. Translation
             # failures must never discard a successfully uploaded voice note.
             logger.exception("Voice message transcription or translation failed.")
             return message
+
+    def transcribe_voice_message_after_save(
+        self,
+        *,
+        message: dict,
+        conversation_id: str,
+        sender_id: str,
+        source_language: str | None,
+        mime_type: str,
+        content: bytes,
+    ) -> dict:
+        """Transcribe and translate a voice message after it has been delivered."""
+        return self._transcribe_voice_after_save(
+            message=message,
+            conversation_id=conversation_id,
+            sender_id=sender_id,
+            source_language=source_language,
+            mime_type=mime_type,
+            content=content,
+        )
 
     def send_voice_message(
         self,
@@ -855,14 +835,9 @@ class MessagingService:
                 pass
             raise
 
-        return self._transcribe_voice_after_save(
-            message=message,
-            conversation_id=normalized_conversation_id,
-            sender_id=current_user_id,
-            source_language=source_language,
-            mime_type=mime_type,
-            content=content,
-        )
+        # Deliver the original recording immediately. Transcription and
+        # translation are scheduled separately by the API layer.
+        return message
 
     def get_voice_audio(
         self,
@@ -940,46 +915,27 @@ class MessagingService:
         ):
             raise ConversationNotFoundError
 
-        synthesize = getattr(
-            self.translation_service, "synthesize_speech", None
-        )
-        if not callable(synthesize):
-            raise RuntimeError("Translated text audio is unavailable.")
+        if self.speech_service is None:
+            raise RuntimeError("Translated speech generation is unavailable.")
 
-        try:
-            audio = synthesize(translated.strip(), language)
-        except Exception as exc:
-            logger.exception("Translated text speech synthesis failed.")
-            raise RuntimeError(
-                "Translated text audio is temporarily unavailable."
-            ) from exc
-
-        if (
-            not isinstance(audio, bytes)
-            or not 44 <= len(audio) <= 10 * 1024 * 1024
-            or audio[:4] != b"RIFF"
-            or audio[8:12] != b"WAVE"
-        ):
-            raise RuntimeError("Speech service returned invalid audio.")
-
+        audio = self.speech_service.synthesize(translated, language)
         storage_path = self.voice_storage.save(
             conversation_id=normalized_conversation_id,
-            mime_type="audio/wav",
+            mime_type="audio/mpeg",
             content=audio,
         )
-
         try:
             return self.repository.update_text_message_translated_audio(
                 conversation_id=normalized_conversation_id,
                 message_id=normalized_message_id,
                 storage_path=storage_path,
-                mime_type="audio/wav",
+                mime_type="audio/mpeg",
             )
         except Exception:
             try:
                 self.voice_storage.delete(storage_path)
             except Exception:
-                logger.exception("Could not clean up failed text audio storage.")
+                logger.exception("Could not clean up uncached translated text audio.")
             raise
 
     def prepare_translated_text_audio(
@@ -1016,10 +972,11 @@ class MessagingService:
         )
 
         storage_path = message.get("translated_text_audio_storage_path")
+        mime_type = message.get("translated_text_audio_mime_type")
         if (
             message.get("translated_text_audio_available") is not True
             or not isinstance(storage_path, str)
-            or message.get("translated_text_audio_mime_type") != "audio/wav"
+            or mime_type not in ("audio/wav", "audio/mpeg")
         ):
             raise RuntimeError("Translated text audio is unavailable.")
 
@@ -1030,7 +987,7 @@ class MessagingService:
                 "Translated text audio is temporarily unavailable."
             ) from exc
 
-        return content, "audio/wav"
+        return content, mime_type
 
     def get_translated_voice_audio(
         self,
@@ -1039,6 +996,7 @@ class MessagingService:
         conversation_id: str,
         message_id: str,
     ) -> tuple[bytes, str]:
+        """Return cached translated voice audio, generating MP3 on first playback."""
         normalized_conversation_id = self._normalize_conversation_id(
             conversation_id
         )
@@ -1057,21 +1015,65 @@ class MessagingService:
             conversation_id=normalized_conversation_id,
             message_id=normalized_message_id,
         )
-        if (
-            message is None
-            or not message.get("translated_audio_storage_path")
-        ):
+        if message is None:
             raise ConversationNotFoundError
 
-        try:
-            content = self.voice_storage.read(
-                message["translated_audio_storage_path"]
+        storage_path = message.get("translated_audio_storage_path")
+        mime_type = message.get("translated_audio_mime_type")
+
+        if not storage_path:
+            translated = message.get("translated_text")
+            language = message.get("target_language")
+            if (
+                not isinstance(translated, str)
+                or not translated.strip()
+                or not isinstance(language, str)
+                or language not in LANGUAGES
+            ):
+                raise ConversationNotFoundError
+            if self.speech_service is None:
+                raise RuntimeError(
+                    "Translated speech generation is unavailable."
+                )
+
+            audio = self.speech_service.synthesize(translated, language)
+            storage_path = self.voice_storage.save(
+                conversation_id=normalized_conversation_id,
+                mime_type="audio/mpeg",
+                content=audio,
             )
+            try:
+                updated = self.repository.update_voice_message_translated_audio(
+                    conversation_id=normalized_conversation_id,
+                    message_id=normalized_message_id,
+                    storage_path=storage_path,
+                    mime_type="audio/mpeg",
+                )
+                mime_type = (
+                    updated.get("translated_audio_mime_type", "audio/mpeg")
+                    if isinstance(updated, dict)
+                    else "audio/mpeg"
+                )
+            except Exception:
+                try:
+                    self.voice_storage.delete(storage_path)
+                except Exception:
+                    logger.exception(
+                        "Could not clean up uncached translated voice audio."
+                    )
+                raise
+
+        if mime_type not in ("audio/wav", "audio/mpeg"):
+            raise RuntimeError(
+                "Translated voice audio has an unsupported format."
+            )
+        try:
+            content = self.voice_storage.read(storage_path)
         except VoiceStorageError as exc:
             raise RuntimeError(
                 "Translated voice audio is unavailable."
             ) from exc
-        return content, "audio/wav"
+        return content, mime_type
 
     @staticmethod
     def _validate_reaction_emoji(emoji: str) -> str:

@@ -81,12 +81,15 @@ def get_messaging_service():
         )
         from app.services.messaging import MessagingService
         from app.services.gemini_service import GeminiTranslationService
+        from app.services.speech import GTTSpeechService
 
         repository = SupabaseMessagingRepository(get_supabase_client())
         translator = GeminiTranslationService(settings)
+        speech = GTTSpeechService()
         return MessagingService(
             repository,
             translation_service=translator,
+            speech_service=speech,
         )
     except RuntimeError as exc:
         raise HTTPException(

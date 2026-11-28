@@ -42,6 +42,7 @@ class FakeMessagingService:
         self.read_calls = []
         self.read_error = None
         self.voice_send_calls = []
+        self.voice_translation_calls = []
         self.voice_audio_calls = []
         self.voice_send_error = None
         self.voice_audio_error = None
@@ -123,6 +124,9 @@ class FakeMessagingService:
             "message_type": "voice",
             "audio_duration_ms": kwargs["duration_ms"],
         }
+
+    def transcribe_voice_message_after_save(self, **kwargs):
+        self.voice_translation_calls.append(kwargs)
 
     def get_voice_audio(self, **kwargs):
         self.voice_audio_calls.append(kwargs)
@@ -414,6 +418,14 @@ def test_upload_voice_message_uses_authenticated_user(client):
         "conversation_id": CONVERSATION_ID,
         "mime_type": "audio/webm",
         "duration_ms": 4200,
+        "content": b"audio-data",
+    }]
+    assert service.voice_translation_calls == [{
+        "message": response.json()["message"],
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "source_language": None,
+        "mime_type": "audio/webm",
         "content": b"audio-data",
     }]
 
