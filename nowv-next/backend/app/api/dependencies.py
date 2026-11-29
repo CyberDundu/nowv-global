@@ -12,6 +12,39 @@ from app.services.sessions import SessionService
 
 
 @lru_cache(maxsize=1)
+def _create_product_image_storage():
+    from app.services.product_image_storage import (
+        PrivateProductImageStorage,
+        SupabaseProductImageStorage,
+    )
+
+    if settings.environment != "production":
+        return PrivateProductImageStorage()
+
+    if not settings.supabase_configured:
+        raise RuntimeError("Supabase product-image storage is not configured.")
+
+    from supabase import create_client
+
+    storage_client = create_client(
+        settings.supabase_url,
+        settings.supabase_service_key.get_secret_value(),
+    )
+    return SupabaseProductImageStorage(storage_client)
+
+
+def get_product_image_storage():
+    try:
+        return _create_product_image_storage()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Product-image storage is unavailable.",
+        ) from exc
+
+
+
+@lru_cache(maxsize=1)
 def get_supabase_client():
     client = create_supabase_client(settings)
     if client is None:
@@ -240,4 +273,24 @@ def get_marketplace_service():
         raise HTTPException(
             status_code=503,
             detail="Marketplace service is not configured.",
+        ) from exc
+
+def get_marketplace_product_service():
+    try:
+        from app.repositories.supabase_marketplace_products import (
+            SupabaseMarketplaceProductRepository,
+        )
+        from app.services.marketplace_products import MarketplaceProductService
+
+        repository = SupabaseMarketplaceProductRepository(get_supabase_client())
+        return MarketplaceProductService(
+            repository,
+            get_product_image_storage(),
+        )
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace product service is not configured.",
         ) from exc

@@ -393,3 +393,326 @@ def test_seller_application_review_and_resubmission_persist_in_local_supabase(
                 "Marketplace integration cleanup failed: "
                 + cleanup.stderr
             )
+
+
+def test_marketplace_product_lifecycle_and_image_access_in_local_supabase(
+    monkeypatch,
+    tmp_path,
+):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.api.dependencies import _create_product_image_storage
+
+    assert settings.environment == "test"
+    assert settings.supabase_configured
+
+    api_host = urlsplit(settings.supabase_url).hostname
+    db_url = os.environ["NOWV_TEST_DATABASE_URL"]
+    db_host = urlsplit(db_url).hostname
+    psql = os.environ["NOWV_TEST_PSQL_BIN"]
+
+    assert api_host in {"127.0.0.1", "localhost"}
+    assert db_host in {"127.0.0.1", "localhost"}
+    assert _trusted_origin() in settings.trusted_origins
+
+    seller, buyer = [
+        "mpit_" + secrets.token_hex(7)
+        for _ in range(2)
+    ]
+    usernames = [seller, buyer]
+    password = "NowV-Local-Marketplace-2026!"
+    quoted_usernames = ", ".join(
+        f"'{username}'" for username in usernames
+    )
+
+    cleanup_sql = (
+        "DELETE FROM public.nowv_marketplace_products "
+        "WHERE seller_id IN ("
+        "SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username IN ({quoted_usernames}));\n"
+        "DELETE FROM public.nowv_marketplace_seller_applications "
+        "WHERE user_id IN ("
+        "SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username IN ({quoted_usernames})) "
+        "OR reviewed_by IN ("
+        "SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username IN ({quoted_usernames}));\n"
+        "DELETE FROM public.nowv_user_sessions "
+        "WHERE user_id IN ("
+        "SELECT nowv_id FROM public.nowv_users "
+        f"WHERE username IN ({quoted_usernames}));\n"
+        "DELETE FROM public.nowv_users "
+        f"WHERE username IN ({quoted_usernames});\n"
+    )
+
+    original_reviewer_ids = settings.marketplace_reviewer_ids
+    monkeypatch.setenv(
+        "NOWV_PRODUCT_IMAGE_DIR",
+        str(tmp_path / "private-product-images"),
+    )
+    _create_product_image_storage.cache_clear()
+
+    db = create_supabase_client(settings)
+
+    try:
+        with (
+            TestClient(app, client=("127.0.0.1", 12461)) as registrar,
+            TestClient(app, client=("127.0.0.1", 12462)) as seller_client,
+            TestClient(app, client=("127.0.0.1", 12463)) as buyer_client,
+        ):
+            for username in usernames:
+                _register_and_verify(registrar, username, password)
+
+            rows = (
+                db.table("nowv_users")
+                .select("nowv_id,username")
+                .in_("username", usernames)
+                .execute()
+                .data
+            )
+            assert isinstance(rows, list) and len(rows) == 2
+
+            user_ids = {
+                row["username"]: row["nowv_id"]
+                for row in rows
+            }
+            seller_id = user_ids[seller]
+            buyer_id = user_ids[buyer]
+
+            # The buyer is the reviewer for this isolated integration test.
+            monkeypatch.setattr(
+                settings,
+                "marketplace_reviewer_ids",
+                buyer_id,
+            )
+
+            _login(seller_client, seller, password)
+            _login(buyer_client, buyer, password)
+
+            base = "/api/v1/marketplace"
+            origin_headers = {"Origin": _trusted_origin()}
+
+            # An unapproved account cannot create a listing.
+            product_payload = {
+                "name": "Integration Test Cotton Fabric",
+                "description": "A product created by the marketplace E2E test.",
+                "price": "12.50",
+                "currency": "USD",
+                "available_quantity": 25,
+                "availability_status": "in_stock",
+            }
+
+            unauthorized_create = buyer_client.post(
+                f"{base}/products",
+                json=product_payload,
+                headers=origin_headers,
+            )
+            assert unauthorized_create.status_code == 403
+
+            # Submit and approve the seller application.
+            application = seller_client.post(
+                f"{base}/seller-application",
+                json=_application_payload("Product Integration Shop"),
+                headers=origin_headers,
+            )
+            assert application.status_code == 201, application.text
+            assert application.json()["application"]["status"] == "pending"
+
+            approval = buyer_client.post(
+                f"{base}/review/applications/{seller_id}/approve",
+                json={"reviewer_notes": "Product integration approval."},
+                headers=origin_headers,
+            )
+            assert approval.status_code == 200, approval.text
+            assert approval.json()["application"]["status"] == "approved"
+
+            # Create a draft listing.
+            created = seller_client.post(
+                f"{base}/products",
+                json=product_payload,
+                headers=origin_headers,
+            )
+            assert created.status_code == 201, created.text
+
+            product = created.json()["product"]
+            product_id = product["product_id"]
+
+            assert product["seller_id"] == seller_id
+            assert product["name"] == product_payload["name"]
+            assert product["price"] == 12.5
+            assert product["status"] == "draft"
+            assert product["images"] == []
+
+            # A draft cannot be published before it has an image.
+            publish_without_image = seller_client.post(
+                f"{base}/products/{product_id}/publish",
+                headers=origin_headers,
+            )
+            assert publish_without_image.status_code == 409
+
+            # Generate a real JPEG and upload it through the API.
+            image_buffer = BytesIO()
+            Image.new("RGB", (32, 32), (20, 120, 180)).save(
+                image_buffer,
+                format="JPEG",
+            )
+            image_bytes = image_buffer.getvalue()
+
+            uploaded = seller_client.post(
+                f"{base}/products/{product_id}/images",
+                data={"alt_text": "Blue cotton fabric sample"},
+                files={
+                    "file": (
+                        "fabric.jpg",
+                        image_bytes,
+                        "image/jpeg",
+                    )
+                },
+                headers=origin_headers,
+            )
+            assert uploaded.status_code == 201, uploaded.text
+
+            image = uploaded.json()["image"]
+            image_id = image["image_id"]
+            image_url = image["url"]
+
+            assert image["alt_text"] == "Blue cotton fabric sample"
+            assert image["display_order"] == 0
+
+            # The owner can retrieve a draft image; another user cannot.
+            owner_draft_image = seller_client.get(image_url)
+            assert owner_draft_image.status_code == 200
+            assert owner_draft_image.headers["content-type"] == "image/webp"
+            assert owner_draft_image.content.startswith(b"RIFF")
+            assert owner_draft_image.content[8:12] == b"WEBP"
+
+            buyer_draft_image = buyer_client.get(image_url)
+            assert buyer_draft_image.status_code == 404
+
+            # Publish the listing.
+            published = seller_client.post(
+                f"{base}/products/{product_id}/publish",
+                headers=origin_headers,
+            )
+            assert published.status_code == 200, published.text
+            assert published.json()["product"]["status"] == "active"
+
+            # The buyer can discover the active product.
+            catalog = buyer_client.get(
+                f"{base}/products",
+                params={"q": "Integration Test Cotton Fabric"},
+            )
+            assert catalog.status_code == 200, catalog.text
+
+            matching = [
+                item for item in catalog.json()["products"]
+                if item["product_id"] == product_id
+            ]
+            assert len(matching) == 1
+
+            public_product = matching[0]
+            assert public_product["seller_id"] == seller_id
+            assert public_product["status"] == "active"
+            assert public_product["seller"]["shop_name"] == (
+                "Product Integration Shop"
+            )
+            assert len(public_product["images"]) == 1
+            assert public_product["images"][0]["image_id"] == image_id
+
+            # Active product images are available to authenticated buyers.
+            buyer_public_image = buyer_client.get(image_url)
+            assert buyer_public_image.status_code == 200
+            assert buyer_public_image.content == owner_draft_image.content
+
+            # A buyer cannot edit or archive another seller's product.
+            buyer_update = buyer_client.patch(
+                f"{base}/products/{product_id}",
+                json={"name": "Unauthorized product edit"},
+                headers=origin_headers,
+            )
+            assert buyer_update.status_code == 403
+
+            buyer_archive = buyer_client.post(
+                f"{base}/products/{product_id}/archive",
+                headers=origin_headers,
+            )
+            assert buyer_archive.status_code == 403
+
+            # The seller can archive the product.
+            archived = seller_client.post(
+                f"{base}/products/{product_id}/archive",
+                headers=origin_headers,
+            )
+            assert archived.status_code == 200, archived.text
+            assert archived.json()["product"]["status"] == "archived"
+
+            # Archived products and their images are no longer public.
+            hidden_product = buyer_client.get(
+                f"{base}/products/{product_id}"
+            )
+            assert hidden_product.status_code == 404
+
+            hidden_image = buyer_client.get(image_url)
+            assert hidden_image.status_code == 404
+
+            # The owner retains access to the archived image.
+            owner_archived_image = seller_client.get(image_url)
+            assert owner_archived_image.status_code == 200
+            assert owner_archived_image.content == owner_draft_image.content
+
+            # Verify persisted database state and image metadata.
+            persisted_product = (
+                db.table("nowv_marketplace_products")
+                .select(
+                    "product_id,seller_id,name,status,price,currency,"
+                    "available_quantity,availability_status"
+                )
+                .eq("product_id", product_id)
+                .single()
+                .execute()
+                .data
+            )
+            assert persisted_product["seller_id"] == seller_id
+            assert persisted_product["status"] == "archived"
+            assert persisted_product["price"] == 12.5
+
+            persisted_images = (
+                db.table("nowv_marketplace_product_images")
+                .select(
+                    "image_id,product_id,storage_path,mime_type,size_bytes"
+                )
+                .eq("product_id", product_id)
+                .execute()
+                .data
+            )
+            assert len(persisted_images) == 1
+            assert persisted_images[0]["image_id"] == image_id
+            assert persisted_images[0]["mime_type"] == "image/webp"
+            assert persisted_images[0]["storage_path"].endswith(".webp")
+
+    finally:
+        _create_product_image_storage.cache_clear()
+        settings.marketplace_reviewer_ids = original_reviewer_ids
+
+        cleanup = subprocess.run(
+            [
+                psql,
+                "-d",
+                db_url,
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                cleanup_sql,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cleanup.returncode != 0:
+            pytest.fail(
+                "Marketplace product integration cleanup failed: "
+                + cleanup.stderr
+            )

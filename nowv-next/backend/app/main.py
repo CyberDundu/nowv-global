@@ -70,6 +70,13 @@ app.add_middleware(
             r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/attachments",
             51 * 1024 * 1024,
         ),
+        (
+            "POST",
+            r"/api/v1/marketplace/products/"
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+            r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/images",
+            6 * 1024 * 1024,
+        ),
     ),
 )
 
@@ -89,7 +96,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.trusted_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Content-Type"],
 )
 
