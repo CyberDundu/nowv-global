@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import SellerVerification from './SellerVerification'
 
 type CurrentUser = {
   username: string | null
@@ -83,7 +84,7 @@ type IncomingMessage = ChatMessage & {
   sender_display_name: string
 }
 
-type View = 'chats' | 'people' | 'profile'
+type View = 'chats' | 'people' | 'profile' | 'shop'
 
 function formatDuration(milliseconds?: number | null): string {
   const seconds = Math.floor(Math.max(0, milliseconds ?? 0) / 1000)
@@ -1325,7 +1326,7 @@ function MessagingWorkspace({
     }
   }
 
-  const showingSearch = searchQuery.trim().replace(/^@/, '').length >= 2
+  const showingSearch = view !== 'shop' && searchQuery.trim().replace(/^@/, '').length >= 2
 
   return (
     <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] text-[#171717]">
@@ -1358,6 +1359,23 @@ function MessagingWorkspace({
             }`}
           >
             ♙
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedConversation(null)
+              setSearchQuery('')
+              setView('shop')
+            }}
+            aria-label="My Shop"
+            title="My Shop"
+            className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
+              view === 'shop'
+                ? 'bg-[#F47721] text-white'
+                : 'text-white/55 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            ◈
           </button>
           <button
             type="button"
@@ -1411,18 +1429,37 @@ function MessagingWorkspace({
                 ? 'Find people'
                 : view === 'profile'
                   ? 'Your profile'
-                  : 'Messages'}
+                  : view === 'shop'
+                    ? 'My Shop'
+                    : 'Messages'}
             </h1>
-            <button
-              type="button"
-              onClick={() => {
-                setView('people')
-                setSearchQuery('')
-              }}
-              className="rounded-lg bg-orange-50 px-3 py-2 text-xs font-semibold text-[#E76B19] transition hover:bg-orange-100"
-            >
-              + New chat
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedConversation(null)
+                  setSearchQuery('')
+                  setView('shop')
+                }}
+                className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                  view === 'shop'
+                    ? 'bg-[#F47721] text-white'
+                    : 'bg-orange-50 text-[#E76B19] hover:bg-orange-100'
+                }`}
+              >
+                My Shop
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setView('people')
+                  setSearchQuery('')
+                }}
+                className="rounded-lg bg-orange-50 px-3 py-2 text-xs font-semibold text-[#E76B19] transition hover:bg-orange-100"
+              >
+                + New chat
+              </button>
+            </div>
           </div>
 
           <label className="mt-4 flex items-center gap-2 rounded-xl bg-[#f5f5f4] px-3 py-3 focus-within:ring-2 focus-within:ring-[#F47721]/20">
@@ -1457,7 +1494,14 @@ function MessagingWorkspace({
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {showingSearch ? (
+          {view === 'shop' ? (
+            <div className="p-5">
+              <p className="text-sm font-bold text-gray-900">Your seller account</p>
+              <p className="mt-2 text-xs leading-5 text-gray-500">
+                Apply to open your shop, check your verification status, or review seller applications if your account is authorized.
+              </p>
+            </div>
+          ) : showingSearch ? (
             <div className="p-3">
               <p className="px-3 py-2 text-[11px] font-bold uppercase tracking-[0.16em] text-gray-400">
                 Search results
@@ -1793,7 +1837,9 @@ function MessagingWorkspace({
           </div>
         )}
 
-        {view === 'profile' ? (
+        {view === 'shop' ? (
+          <SellerVerification />
+        ) : view === 'profile' ? (
           <div className="flex flex-1 items-center justify-center p-8 text-center">
             <div className="max-w-sm">
               <NowVSymbol />

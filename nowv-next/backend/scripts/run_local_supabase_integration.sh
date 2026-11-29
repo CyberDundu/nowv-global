@@ -48,4 +48,5 @@ PY
 
 exec .venv/bin/python -m pytest -v \
     tests/integration/test_auth_supabase_e2e.py \
-    tests/integration/test_messaging_supabase_e2e.py
+    tests/integration/test_messaging_supabase_e2e.py \
+    tests/integration/test_marketplace_supabase_e2e.py

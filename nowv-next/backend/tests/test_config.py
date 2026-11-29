@@ -161,3 +161,35 @@ def test_supabase_url_cannot_contain_embedded_credentials():
             supabase_url="https://user:password@example.supabase.co",
             supabase_service_key="test-secret",
         )
+
+
+def test_marketplace_reviewer_ids_are_empty_by_default():
+    config = Settings(_env_file=None)
+
+    assert config.marketplace_reviewer_ids == ""
+    assert config.marketplace_reviewer_id_set == frozenset()
+
+
+def test_marketplace_reviewer_ids_are_parsed_and_normalized():
+    config = Settings(
+        _env_file=None,
+        marketplace_reviewer_ids=(
+            "NOWV-STAFF001, NOWV-STAFF002,nowv-staff001"
+        ),
+    )
+
+    assert config.marketplace_reviewer_id_set == frozenset({
+        "NOWV-STAFF001",
+        "NOWV-STAFF002",
+    })
+
+
+def test_marketplace_reviewer_ids_ignore_empty_entries():
+    config = Settings(
+        _env_file=None,
+        marketplace_reviewer_ids=" , NOWV-STAFF001, ",
+    )
+
+    assert config.marketplace_reviewer_id_set == frozenset({
+        "NOWV-STAFF001",
+    })

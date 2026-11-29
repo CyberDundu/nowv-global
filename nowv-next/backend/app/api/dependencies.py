@@ -131,6 +131,16 @@ def get_current_session(request: Request):
     return session
 
 
+
+def require_marketplace_reviewer(
+    session=Depends(get_current_session),
+) -> None:
+    if session.user_id.upper() not in settings.marketplace_reviewer_id_set:
+        raise HTTPException(
+            status_code=403,
+            detail="Marketplace reviewer access required.",
+        )
+
 def get_rate_limit_service():
     from app.services.rate_limits import RateLimitService
 
@@ -214,3 +224,20 @@ def require_verify_email_rate_limit(
     service=Depends(get_rate_limit_service),
 ) -> None:
     _enforce_rate_limit(request, service, "auth_verify_email")
+
+
+
+def get_marketplace_service():
+    try:
+        from app.repositories.supabase_marketplace import (
+            SupabaseMarketplaceRepository,
+        )
+        from app.services.marketplace import MarketplaceService
+
+        repository = SupabaseMarketplaceRepository(get_supabase_client())
+        return MarketplaceService(repository)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace service is not configured.",
+        ) from exc

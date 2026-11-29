@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     email_from_name: str = "NowV"
     frontend_url: str | None = None
 
+    # Comma-separated NowV account IDs authorized to review marketplace sellers.
+    marketplace_reviewer_ids: str = ""
     # Authentication session policies.
     session_absolute_lifetime_days: int = Field(default=30, ge=1, le=365)
     session_inactivity_timeout_days: int = Field(default=7, ge=1, le=30)
@@ -69,6 +71,15 @@ class Settings(BaseSettings):
     session_cookie_secure: bool = False
     session_cookie_httponly: bool = True
     session_cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+
+
+    @property
+    def marketplace_reviewer_id_set(self) -> frozenset[str]:
+        return frozenset(
+            reviewer_id.strip().upper()
+            for reviewer_id in self.marketplace_reviewer_ids.split(",")
+            if reviewer_id.strip()
+        )
 
     @property
     def email_delivery_configured(self) -> bool:

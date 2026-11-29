@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
 from app.api.messaging import router as messaging_router
+from app.api.marketplace import router as marketplace_router
 from app.core.config import settings
 from app.core.middleware import RequestSizeLimitMiddleware
 from app.core.security import PasswordCapacityExceeded
@@ -103,3 +104,5 @@ def health_check() -> dict[str, str]:
 
 app.include_router(auth_router, prefix=settings.api_v1_prefix)
 app.include_router(messaging_router, prefix=settings.api_v1_prefix)
+
+app.include_router(marketplace_router, prefix=settings.api_v1_prefix)
