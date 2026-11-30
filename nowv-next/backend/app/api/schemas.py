@@ -87,6 +87,13 @@ class SendMessageRequest(BaseModel):
         default=None, min_length=36, max_length=36
     )
 
+
+class ShareProductMessageRequest(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    product_id: str = Field(min_length=36, max_length=36)
+
 class EditMessageRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)

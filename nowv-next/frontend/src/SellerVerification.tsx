@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import SellerProductDashboard from './SellerProductDashboard'
 
 type SellerApplication = {
   user_id: string
@@ -423,9 +424,10 @@ export default function SellerVerification() {
               <StatusPill status="approved" />
               <h3 className="mt-3 text-lg font-bold text-gray-900">Your seller account is verified</h3>
               <p className="mt-1 text-sm text-gray-600">
-                Your shop has been approved. Product publishing will be available as the marketplace listing tools are introduced.
+                Your shop is approved. You can now manage your product listings.
               </p>
               <ApplicationDetails application={application} />
+              <SellerProductDashboard />
             </div>
           ) : application?.status === 'pending' ? (
             <div className="mt-7 rounded-2xl border border-amber-200 bg-amber-50 p-5">

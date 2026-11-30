@@ -626,6 +626,126 @@ def test_marketplace_product_lifecycle_and_image_access_in_local_supabase(
             assert buyer_public_image.status_code == 200
             assert buyer_public_image.content == owner_draft_image.content
 
+            # Establish the seller's incoming-feed baseline before sharing.
+            seller_baseline = seller_client.get(
+                "/api/v1/messaging/incoming-messages"
+            )
+            assert seller_baseline.status_code == 200, seller_baseline.text
+            seller_baseline_time = seller_baseline.json()["server_time"]
+
+            # Start a direct buyer-to-seller conversation and share the
+            # published product through the dedicated product-share endpoint.
+            conversation_response = buyer_client.post(
+                "/api/v1/messaging/conversations",
+                json={"other_user_id": seller_id},
+                headers=origin_headers,
+            )
+            assert conversation_response.status_code == 201, (
+                conversation_response.text
+            )
+            conversation_id = conversation_response.json()[
+                "conversation"
+            ]["conversation_id"]
+
+            shared_response = buyer_client.post(
+                f"/api/v1/messaging/conversations/{conversation_id}/product-shares",
+                json={"product_id": product_id},
+                headers=origin_headers,
+            )
+            assert shared_response.status_code == 201, shared_response.text
+            shared_message = shared_response.json()["message"]
+            message_id = shared_message["message_id"]
+            assert shared_message["sender_id"] == buyer_id
+            assert shared_message["conversation_id"] == conversation_id
+            assert shared_message["message_type"] == "product"
+            snapshot = shared_message["shared_product_snapshot"]
+
+            # The snapshot contains public fields only, never private storage
+            # paths or image metadata.
+            assert set(snapshot) == {
+                "product_id",
+                "name",
+                "description",
+                "price",
+                "currency",
+                "available_quantity",
+                "availability_status",
+                "images",
+                "seller",
+            }
+            assert snapshot["product_id"] == product_id
+            assert snapshot["name"] == product_payload["name"]
+            assert snapshot["description"] == product_payload["description"]
+            assert float(snapshot["price"]) == public_product["price"]
+            assert snapshot["currency"] == product_payload["currency"]
+            assert snapshot["available_quantity"] == 25
+            assert snapshot["availability_status"] == "in_stock"
+
+            assert len(snapshot["images"]) == 1
+            snapshot_image = snapshot["images"][0]
+            assert snapshot_image == {
+                "image_id": image_id,
+                "url": image_url,
+                "alt_text": "Blue cotton fabric sample",
+                "display_order": 0,
+            }
+            assert set(snapshot_image) == {
+                "image_id",
+                "url",
+                "alt_text",
+                "display_order",
+            }
+
+            snapshot_seller = snapshot["seller"]
+            assert set(snapshot_seller) == {
+                "user_id",
+                "username",
+                "display_name",
+                "shop_name",
+                "shop_description",
+                "country",
+                "city",
+            }
+            assert snapshot_seller["user_id"] == seller_id
+            assert snapshot_seller["username"] == seller
+            assert snapshot_seller["shop_name"] == "Product Integration Shop"
+
+            # Both conversation participants receive the same persisted
+            # snapshot in their message history.
+            for participant_client in (buyer_client, seller_client):
+                history = participant_client.get(
+                    f"/api/v1/messaging/conversations/{conversation_id}/messages"
+                )
+                assert history.status_code == 200, history.text
+                matching_messages = [
+                    item for item in history.json()["messages"]
+                    if item["message_id"] == message_id
+                ]
+                assert len(matching_messages) == 1
+                assert matching_messages[0]["message_type"] == "product"
+                assert (
+                    matching_messages[0]["shared_product_snapshot"] == snapshot
+                )
+
+            # The seller's incoming feed must serialize the product snapshot
+            # returned by the database RPC.
+            incoming_seller = seller_client.get(
+                "/api/v1/messaging/incoming-messages",
+                params={
+                    "after_created_at": seller_baseline_time,
+                    "after_message_id": "00000000-0000-0000-0000-000000000000",
+                },
+            )
+            assert incoming_seller.status_code == 200, incoming_seller.text
+            incoming_matches = [
+                item
+                for item in incoming_seller.json()["messages"]
+                if item["message_id"] == message_id
+            ]
+            assert len(incoming_matches) == 1
+            assert incoming_matches[0]["message_type"] == "product"
+            assert incoming_matches[0]["shared_product_snapshot"] == snapshot
+
             # A buyer cannot edit or archive another seller's product.
             buyer_update = buyer_client.patch(
                 f"{base}/products/{product_id}",
@@ -656,6 +776,26 @@ def test_marketplace_product_lifecycle_and_image_access_in_local_supabase(
 
             hidden_image = buyer_client.get(image_url)
             assert hidden_image.status_code == 404
+
+            # Archiving the listing must not erase the historical product
+            # message or alter its immutable snapshot for either participant.
+            for participant_client in (buyer_client, seller_client):
+                archived_history = participant_client.get(
+                    f"/api/v1/messaging/conversations/{conversation_id}/messages"
+                )
+                assert archived_history.status_code == 200, (
+                    archived_history.text
+                )
+                archived_matches = [
+                    item
+                    for item in archived_history.json()["messages"]
+                    if item["message_id"] == message_id
+                ]
+                assert len(archived_matches) == 1
+                assert archived_matches[0]["message_type"] == "product"
+                assert (
+                    archived_matches[0]["shared_product_snapshot"] == snapshot
+                )
 
             # The owner retains access to the archived image.
             owner_archived_image = seller_client.get(image_url)

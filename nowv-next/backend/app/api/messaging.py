@@ -9,6 +9,7 @@ from app.services.attachment_storage import MAX_ATTACHMENT_BYTES
 
 from app.api.dependencies import (
     get_current_session,
+    get_marketplace_product_service,
     get_messaging_service,
     require_trusted_origin,
 )
@@ -17,6 +18,7 @@ from app.api.schemas import (
     EditMessageRequest,
     MessageReactionRequest,
     SendMessageRequest,
+    ShareProductMessageRequest,
 )
 from app.services.messaging import (
     ConversationNotFoundError,
@@ -146,6 +148,41 @@ def send_message(
             detail="Conversation not found.",
         ) from None
 
+
+    return {"message": message}
+
+
+@router.post(
+    "/conversations/{conversation_id}/product-shares",
+    status_code=201,
+)
+def send_product_share_message(
+    conversation_id: str,
+    payload: ShareProductMessageRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+    marketplace_products=Depends(get_marketplace_product_service),
+):
+    try:
+        message = messaging.send_product_share_message(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            product_id=payload.product_id,
+            marketplace_product_service=marketplace_products,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        ) from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Product sharing is temporarily unavailable.",
+        ) from exc
 
     return {"message": message}
 

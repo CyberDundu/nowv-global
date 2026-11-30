@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from app.api.dependencies import (
     get_current_session,
+    get_marketplace_product_service,
     get_messaging_service,
     require_trusted_origin,
 )
@@ -27,6 +28,15 @@ class FakeMessagingService:
         self.create_conversation_calls = []
         self.list_conversations_calls = []
         self.send_calls = []
+        self.product_share_calls = []
+        self.product_share_error = None
+        self.product_share_result = {
+            "message_id": "22222222-2222-4222-8222-222222222222",
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Product shared",
+            "message_type": "product",
+        }
         self.history_calls = []
 
         self.create_error = None
@@ -187,6 +197,12 @@ class FakeMessagingService:
             "body": kwargs["body"],
         }
 
+    def send_product_share_message(self, **kwargs):
+        self.product_share_calls.append(kwargs)
+        if self.product_share_error:
+            raise self.product_share_error
+        return self.product_share_result
+
     def list_messages(self, **kwargs):
         self.history_calls.append(kwargs)
         if self.history_error:
@@ -204,8 +220,14 @@ def client():
     service = FakeMessagingService()
     session = SimpleNamespace(user_id=USER_ID)
 
+    marketplace_products = object()
+    service.marketplace_products_dependency = marketplace_products
+
     app.dependency_overrides[get_current_session] = lambda: session
     app.dependency_overrides[get_messaging_service] = lambda: service
+    app.dependency_overrides[get_marketplace_product_service] = (
+        lambda: marketplace_products
+    )
     app.dependency_overrides[require_trusted_origin] = lambda: None
 
     with TestClient(app) as test_client:
@@ -933,3 +955,112 @@ def test_message_action_writes_require_trusted_origin(method, path, payload):
         app.dependency_overrides.clear()
     assert response.status_code == 403
     assert service.message_action_calls == []
+
+
+PRODUCT_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def test_share_product_uses_authenticated_sender_and_marketplace_service(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={"product_id": PRODUCT_ID},
+    )
+
+    assert response.status_code == 201
+    assert response.json() == {"message": service.product_share_result}
+    assert service.product_share_calls == [{
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "product_id": PRODUCT_ID,
+        "marketplace_product_service": service.marketplace_products_dependency,
+    }]
+
+
+def test_share_product_rejects_client_supplied_identity(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={
+            "product_id": PRODUCT_ID,
+            "sender_id": "NOWV-ATTACKER001",
+        },
+    )
+
+    assert response.status_code == 422
+    assert service.product_share_calls == []
+
+
+def test_share_product_rejects_invalid_product_id_length(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={"product_id": "not-a-product-id"},
+    )
+
+    assert response.status_code == 422
+    assert service.product_share_calls == []
+
+
+def test_share_product_maps_invalid_product_to_422(client):
+    test_client, service = client
+    service.product_share_error = InvalidMessagingInputError(
+        "This product cannot be shared in this conversation."
+    )
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={"product_id": PRODUCT_ID},
+    )
+
+    assert response.status_code == 422
+
+
+def test_share_product_maps_non_member_to_404(client):
+    test_client, service = client
+    service.product_share_error = ConversationNotFoundError()
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={"product_id": PRODUCT_ID},
+    )
+
+    assert response.status_code == 404
+
+
+def test_share_product_maps_service_unavailable_to_503(client):
+    test_client, service = client
+    service.product_share_error = RuntimeError("internal details")
+
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+        json={"product_id": PRODUCT_ID},
+    )
+
+    assert response.status_code == 503
+    assert "internal details" not in response.text
+
+
+def test_product_share_requires_trusted_origin():
+    service = FakeMessagingService()
+    marketplace_products = object()
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_current_session] = (
+        lambda: SimpleNamespace(user_id=USER_ID)
+    )
+    app.dependency_overrides[get_messaging_service] = lambda: service
+    app.dependency_overrides[get_marketplace_product_service] = (
+        lambda: marketplace_products
+    )
+
+    try:
+        with TestClient(app) as test_client:
+            response = test_client.post(
+                f"/api/v1/messaging/conversations/{CONVERSATION_ID}/product-shares",
+                json={"product_id": PRODUCT_ID},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+    assert service.product_share_calls == []

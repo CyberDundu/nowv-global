@@ -4,6 +4,7 @@ import logging
 import re
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Protocol
 from uuid import UUID
 
@@ -81,6 +82,14 @@ class MessagingRepository(Protocol):
         self, *, conversation_id: str, sender_id: str, body: str,
         reply_to_message_id: str | None = None
     ) -> dict: ...
+    def create_product_share_message(
+        self,
+        *,
+        conversation_id: str,
+        sender_id: str,
+        snapshot: dict,
+    ) -> dict: ...
+
     def get_message_for_reply(
         self, *, conversation_id: str, message_id: str
     ) -> dict | None: ...
@@ -163,12 +172,14 @@ class MessagingService:
         translation_service=None,
         attachment_storage: PrivateAttachmentStorage | None = None,
         speech_service=None,
+        marketplace_product_service=None,
     ) -> None:
         self.repository = repository
         self.voice_storage = voice_storage or PrivateVoiceStorage()
         self.translation_service = translation_service
         self.attachment_storage = attachment_storage or PrivateAttachmentStorage()
         self.speech_service = speech_service
+        self.marketplace_product_service = marketplace_product_service
 
     @staticmethod
     def _public_profile(user: dict) -> dict:
@@ -365,6 +376,200 @@ class MessagingService:
         except Exception:
             logger.exception("Message translation failed after delivery.")
             return message
+
+    @staticmethod
+    def _normalize_product_id(product_id: str) -> str:
+        if not isinstance(product_id, str):
+            raise InvalidMessagingInputError("Invalid product.")
+        try:
+            return str(UUID(product_id))
+        except ValueError:
+            raise InvalidMessagingInputError("Invalid product.") from None
+
+    def send_product_share_message(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        product_id: str,
+        marketplace_product_service=None,
+    ) -> dict:
+        """Share an active listing with its verified conversation recipient."""
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_product_id = self._normalize_product_id(product_id)
+        sender_id = self._normalize_user_id(current_user_id)
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=sender_id,
+        ):
+            raise ConversationNotFoundError
+
+        conversation = self.repository.get_conversation(
+            normalized_conversation_id
+        )
+        if not isinstance(conversation, dict):
+            raise ConversationNotFoundError
+
+        try:
+            participant_low = self._normalize_user_id(
+                conversation.get("direct_user_low")
+            )
+            participant_high = self._normalize_user_id(
+                conversation.get("direct_user_high")
+            )
+        except InvalidMessagingInputError:
+            raise ConversationNotFoundError from None
+
+        if sender_id == participant_low:
+            recipient_id = participant_high
+        elif sender_id == participant_high:
+            recipient_id = participant_low
+        else:
+            raise ConversationNotFoundError
+
+        product_service = (
+            marketplace_product_service or self.marketplace_product_service
+        )
+        if product_service is None:
+            raise RuntimeError("Marketplace product service is unavailable.")
+
+        from app.services.marketplace_products import (
+            MarketplaceProductNotFoundError,
+        )
+
+        try:
+            product = product_service.get_product(
+                product_id=normalized_product_id
+            )
+        except MarketplaceProductNotFoundError:
+            raise InvalidMessagingInputError(
+                "This product cannot be shared in this conversation."
+            ) from None
+
+        if not isinstance(product, dict):
+            raise RuntimeError("Marketplace returned an invalid product.")
+
+        try:
+            product_seller_id = self._normalize_user_id(
+                product.get("seller_id")
+            )
+        except InvalidMessagingInputError:
+            raise RuntimeError(
+                "Marketplace returned an invalid product seller."
+            ) from None
+
+        if product_seller_id != recipient_id:
+            raise InvalidMessagingInputError(
+                "This product cannot be shared in this conversation."
+            )
+
+        seller = product.get("seller")
+        images = product.get("images")
+        price = product.get("price")
+        quantity = product.get("available_quantity")
+        name = product.get("name")
+        currency = product.get("currency")
+        availability_status = product.get("availability_status")
+        description = product.get("description")
+
+        if (
+            not isinstance(seller, dict)
+            or not isinstance(images, list)
+            or not images
+            or not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(currency, str)
+            or not isinstance(availability_status, str)
+            or (description is not None and not isinstance(description, str))
+            or isinstance(price, bool)
+            or not isinstance(price, (str, int, float, Decimal))
+            or type(quantity) is not int
+            or quantity < 0
+        ):
+            raise RuntimeError("Marketplace returned an incomplete product.")
+
+        try:
+            snapshot_seller_id = self._normalize_user_id(seller.get("user_id"))
+        except InvalidMessagingInputError:
+            raise RuntimeError(
+                "Marketplace returned an invalid seller profile."
+            ) from None
+
+        if snapshot_seller_id != product_seller_id:
+            raise RuntimeError(
+                "Marketplace returned mismatched seller details."
+            )
+
+        seller_snapshot = {}
+        for field in (
+            "user_id",
+            "username",
+            "display_name",
+            "shop_name",
+            "shop_description",
+            "country",
+            "city",
+        ):
+            value = seller.get(field)
+            if value is not None and not isinstance(value, str):
+                raise RuntimeError("Marketplace returned invalid seller details.")
+            seller_snapshot[field] = (
+                product_seller_id if field == "user_id" else value
+            )
+
+        image_snapshots = []
+        for image in images:
+            if not isinstance(image, dict):
+                raise RuntimeError("Marketplace returned invalid product images.")
+
+            image_id = image.get("image_id")
+            display_order = image.get("display_order")
+            alt_text = image.get("alt_text")
+
+            if (
+                not isinstance(image_id, str)
+                or type(display_order) is not int
+                or (alt_text is not None and not isinstance(alt_text, str))
+            ):
+                raise RuntimeError("Marketplace returned invalid product images.")
+
+            try:
+                image_id = str(UUID(image_id))
+            except ValueError:
+                raise RuntimeError(
+                    "Marketplace returned an invalid product image ID."
+                ) from None
+
+            image_snapshots.append({
+                "image_id": image_id,
+                "url": (
+                    f"/api/v1/marketplace/products/{normalized_product_id}"
+                    f"/images/{image_id}"
+                ),
+                "alt_text": alt_text,
+                "display_order": display_order,
+            })
+
+        snapshot = {
+            "product_id": normalized_product_id,
+            "name": name.strip(),
+            "description": description,
+            "price": str(price),
+            "currency": currency,
+            "available_quantity": quantity,
+            "availability_status": availability_status,
+            "images": image_snapshots,
+            "seller": seller_snapshot,
+        }
+
+        return self.repository.create_product_share_message(
+            conversation_id=normalized_conversation_id,
+            sender_id=sender_id,
+            snapshot=snapshot,
+        )
 
     def send_message(
         self,

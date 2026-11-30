@@ -328,6 +328,46 @@ def test_create_message_inserts_supplied_server_sender():
     },)
 
 
+def test_create_product_share_message_persists_server_snapshot():
+    repository, client = make_repository()
+    snapshot = {
+        "product_id": "2c864d20-51b7-4c6a-8d3e-9f1234567890",
+        "name": "Sample product",
+        "seller": {"user_id": "NOWV-OTHER001"},
+        "images": [],
+    }
+    client.table_responses["nowv_messages"] = [[
+        {
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": USER_ID,
+            "body": "Product shared",
+            "message_type": "product",
+            "shared_product_snapshot": snapshot,
+        }
+    ]]
+
+    result = repository.create_product_share_message(
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        snapshot=snapshot,
+    )
+
+    assert result["message_id"] == MESSAGE_ID
+    assert result["message_type"] == "product"
+    assert result["shared_product_snapshot"] == snapshot
+
+    table_name, query = client.table_calls[0]
+    assert table_name == "nowv_messages"
+    assert methods(query, "insert")[0][1] == ({
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Product shared",
+        "message_type": "product",
+        "shared_product_snapshot": snapshot,
+    },)
+
+
 def test_create_message_persists_reply_message_id():
     repository, client = make_repository()
     reply_id = "2c864d20-51b7-4c6a-8d3e-9f1234567890"

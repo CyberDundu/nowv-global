@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import SellerVerification from './SellerVerification'
+import Marketplace, { type MarketplaceSeller } from './Marketplace'
 
 type CurrentUser = {
   username: string | null
@@ -23,6 +24,31 @@ type Conversation = {
   other_user: UserProfile
 }
 
+type ProductShareSnapshot = {
+  product_id: string
+  name: string
+  description: string | null
+  price: string | number
+  currency: string
+  available_quantity: number
+  availability_status: string
+  images: {
+    image_id: string
+    url: string
+    alt_text: string | null
+    display_order: number
+  }[]
+  seller: {
+    user_id: string
+    username: string | null
+    display_name: string
+    shop_name: string
+    shop_description: string | null
+    country: string
+    city: string | null
+  }
+}
+
 type ChatMessage = {
   message_id: string
   conversation_id: string
@@ -31,7 +57,8 @@ type ChatMessage = {
   created_at: string
   edited_at?: string | null
   deleted_at?: string | null
-  message_type?: 'text' | 'voice' | 'attachment'
+  message_type?: 'text' | 'voice' | 'attachment' | 'product'
+  shared_product_snapshot?: ProductShareSnapshot | null
   attachment_mime_type?: string | null
   attachment_filename?: string | null
   attachment_size_bytes?: number | null
@@ -84,7 +111,7 @@ type IncomingMessage = ChatMessage & {
   sender_display_name: string
 }
 
-type View = 'chats' | 'people' | 'profile' | 'shop'
+type View = 'chats' | 'people' | 'profile' | 'shop' | 'marketplace'
 
 function formatDuration(milliseconds?: number | null): string {
   const seconds = Math.floor(Math.max(0, milliseconds ?? 0) / 1000)
@@ -226,6 +253,9 @@ function MessagingWorkspace({
     createdAt: string
     messageId: string
   } | null>(null)
+  const pendingProductShareMessagesRef = useRef(
+    new Map<string, ChatMessage>(),
+  )
   const incomingWatcherInFlightRef = useRef(false)
   const lastReadMessageIdRef = useRef<string | null>(null)
   const [searchError, setSearchError] = useState('')
@@ -572,7 +602,23 @@ function MessagingWorkspace({
               .map((pending) => pending.message)
               .filter((message) => !serverMessageIds.has(message.message_id))
 
-            return [...data.messages, ...localPendingMessages]
+            for (const message of data.messages) {
+              pendingProductShareMessagesRef.current.delete(message.message_id)
+            }
+
+            const pendingProductMessages = Array.from(
+              pendingProductShareMessagesRef.current.values()
+            ).filter(
+              (message) =>
+                message.conversation_id === selectedConversationId &&
+                !serverMessageIds.has(message.message_id)
+            )
+
+            return [
+              ...data.messages,
+              ...localPendingMessages,
+              ...pendingProductMessages,
+            ]
           })
           setError('')
 
@@ -688,7 +734,7 @@ function MessagingWorkspace({
     }
   }, [messages])
 
-  async function startConversation(user: UserProfile) {
+  async function startConversation(user: UserProfile): Promise<Conversation | null> {
     setCreatingConversation(true)
     setError('')
 
@@ -707,14 +753,57 @@ function MessagingWorkspace({
       setSearchResults([])
       setView('chats')
       await refreshConversations()
+      return data.conversation
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
           : 'Unable to start this conversation.'
       )
+      return null
     } finally {
       setCreatingConversation(false)
+    }
+  }
+
+  async function messageSellerWithProduct(
+    seller: MarketplaceSeller,
+    productId: string,
+  ) {
+    const conversation = await startConversation({
+      nowv_id: seller.user_id,
+      username: seller.username,
+      display_name: seller.display_name,
+      preferred_lang: currentUser.preferred_lang,
+    })
+    if (!conversation) return
+
+    setError('')
+    try {
+      const data = await apiRequest<{ message: ChatMessage }>(
+        `/api/v1/messaging/conversations/${conversation.conversation_id}/product-shares`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ product_id: productId }),
+        },
+      )
+      pendingProductShareMessagesRef.current.set(
+        data.message.message_id,
+        data.message,
+      )
+      setMessages((current) => {
+        if (current.some((item) => item.message_id === data.message.message_id)) {
+          return current
+        }
+        return [...current, data.message]
+      })
+      await refreshConversations()
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'The chat opened, but the product could not be shared.',
+      )
     }
   }
 
@@ -1326,7 +1415,7 @@ function MessagingWorkspace({
     }
   }
 
-  const showingSearch = view !== 'shop' && searchQuery.trim().replace(/^@/, '').length >= 2
+  const showingSearch = (view === 'chats' || view === 'people') && searchQuery.trim().replace(/^@/, '').length >= 2
 
   return (
     <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] text-[#171717]">
@@ -1359,6 +1448,23 @@ function MessagingWorkspace({
             }`}
           >
             ♙
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedConversation(null)
+              setSearchQuery('')
+              setView('marketplace')
+            }}
+            aria-label="Marketplace"
+            title="Marketplace"
+            className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
+              view === 'marketplace'
+                ? 'bg-[#F47721] text-white'
+                : 'text-white/55 hover:bg-white/10 hover:text-white'
+            }`}
+          >
+            ▦
           </button>
           <button
             type="button"
@@ -1406,7 +1512,7 @@ function MessagingWorkspace({
       {/* Conversation list and search */}
       <section
         className={`w-full shrink-0 flex-col border-r border-gray-200 bg-white md:flex md:w-[340px] lg:w-[370px] ${
-          selectedConversation ? 'hidden' : 'flex'
+          selectedConversation || view === 'marketplace' ? 'hidden' : 'flex'
         }`}
       >
         <header className="border-b border-gray-100 px-5 pb-5 pt-6">
@@ -1431,9 +1537,26 @@ function MessagingWorkspace({
                   ? 'Your profile'
                   : view === 'shop'
                     ? 'My Shop'
-                    : 'Messages'}
+                    : view === 'marketplace'
+                      ? 'Marketplace'
+                      : 'Messages'}
             </h1>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedConversation(null)
+                  setSearchQuery('')
+                  setView('marketplace')
+                }}
+                className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                  view === 'marketplace'
+                    ? 'bg-[#F47721] text-white'
+                    : 'bg-orange-50 text-[#E76B19] hover:bg-orange-100'
+                }`}
+              >
+                Marketplace
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1808,7 +1931,9 @@ function MessagingWorkspace({
       {/* Active conversation */}
       <section
         className={`min-w-0 flex-1 flex-col ${
-          selectedConversation ? 'flex' : 'hidden md:flex'
+          selectedConversation || view === 'marketplace' || view === 'shop' || view === 'profile'
+            ? 'flex'
+            : 'hidden md:flex'
         }`}
       >
         {workspaceMessage && (
@@ -1837,7 +1962,19 @@ function MessagingWorkspace({
           </div>
         )}
 
-        {view === 'shop' ? (
+        {view === 'marketplace' ? (
+          <Marketplace
+            creatingConversation={creatingConversation}
+            onBackToChats={() => {
+              setSelectedConversation(null)
+              setSearchQuery('')
+              setView('chats')
+            }}
+            onMessageSeller={(seller: MarketplaceSeller, productId: string) => {
+              void messageSellerWithProduct(seller, productId)
+            }}
+          />
+        ) : view === 'shop' ? (
           <SellerVerification />
         ) : view === 'profile' ? (
           <div className="flex flex-1 items-center justify-center p-8 text-center">
@@ -1889,7 +2026,19 @@ function MessagingWorkspace({
                   void apiRequest<{ messages: ChatMessage[] }>(
                     `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`
                   )
-                    .then((data) => setMessages(data.messages))
+                    .then((data) => {
+                      const serverMessageIds = new Set(
+                        data.messages.map((message) => message.message_id),
+                      )
+                      const pendingProductMessages = Array.from(
+                        pendingProductShareMessagesRef.current.values(),
+                      ).filter(
+                        (message) =>
+                          message.conversation_id === selectedConversation.conversation_id &&
+                          !serverMessageIds.has(message.message_id),
+                      )
+                      setMessages([...data.messages, ...pendingProductMessages])
+                    })
                     .catch((err: unknown) =>
                       setError(
                         err instanceof Error
@@ -1980,6 +2129,60 @@ function MessagingWorkspace({
                           <p className="text-sm italic opacity-70">
                             This message was deleted
                           </p>
+                        ) : message.message_type === 'product' ? (
+                          <div className="min-w-[220px] max-w-sm overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-800">
+                            {message.shared_product_snapshot?.images?.[0] && (
+                              <img
+                                src={message.shared_product_snapshot.images[0].url}
+                                alt={
+                                  message.shared_product_snapshot.images[0].alt_text ||
+                                  message.shared_product_snapshot.name
+                                }
+                                loading="lazy"
+                                className="h-40 w-full object-cover"
+                              />
+                            )}
+                            <div className="p-3">
+                              <p className="text-[10px] font-semibold uppercase tracking-wide text-[#D85F12]">
+                                Shared product
+                              </p>
+                              <p className="mt-1 break-words text-sm font-bold">
+                                {message.shared_product_snapshot?.name || 'Product unavailable'}
+                              </p>
+                              {message.shared_product_snapshot && (
+                                <>
+                                  <p className="mt-1 text-base font-semibold">
+                                    {(() => {
+                                      const snapshot = message.shared_product_snapshot!
+                                      const amount = Number(snapshot.price)
+                                      try {
+                                        return new Intl.NumberFormat(undefined, {
+                                          style: 'currency',
+                                          currency: snapshot.currency,
+                                          maximumFractionDigits: 2,
+                                        }).format(amount)
+                                      } catch {
+                                        return `${snapshot.price} ${snapshot.currency}`
+                                      }
+                                    })()}
+                                  </p>
+                                  <p className="mt-1 text-xs text-gray-500">
+                                    {message.shared_product_snapshot.seller.shop_name}
+                                    {' · '}
+                                    {[message.shared_product_snapshot.seller.city,
+                                      message.shared_product_snapshot.seller.country]
+                                      .filter(Boolean)
+                                      .join(', ')}
+                                  </p>
+                                  {message.shared_product_snapshot.description && (
+                                    <p className="mt-2 line-clamp-3 whitespace-pre-wrap break-words text-xs leading-5 text-gray-600">
+                                      {message.shared_product_snapshot.description}
+                                    </p>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
                         ) : message.message_type === 'attachment' ? (
                           <div className="min-w-[220px]">
                             <p className="mb-2 text-xs font-semibold">

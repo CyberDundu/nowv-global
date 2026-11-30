@@ -29,7 +29,7 @@ class SupabaseMessagingRepository:
     )
     MESSAGE_FIELDS = (
         "message_id,conversation_id,sender_id,body,created_at,"
-        "message_type,audio_duration_ms,transcription,"
+        "message_type,shared_product_snapshot,audio_duration_ms,transcription,"
         "transcription_language,translated_text,source_language,"
         "target_language,translated_audio_available,translated_text_audio_available,"
         "attachment_mime_type,attachment_filename,attachment_size_bytes,"
@@ -600,6 +600,48 @@ class SupabaseMessagingRepository:
         if len(data) != 1:
             raise RuntimeError(
                 "Supabase did not confirm message creation."
+            )
+
+        message = data[0]
+        message["message_id"] = self._uuid(
+            message.get("message_id"),
+            description="message ID",
+        )
+        message["conversation_id"] = self._uuid(
+            message.get("conversation_id"),
+            description="conversation ID",
+        )
+        return message
+
+    def create_product_share_message(
+        self,
+        *,
+        conversation_id: str,
+        sender_id: str,
+        snapshot: dict,
+    ) -> dict:
+        """Persist a server-generated product snapshot as a distinct message."""
+        if not isinstance(snapshot, dict):
+            raise ValueError("Invalid product share snapshot.")
+
+        payload = {
+            "conversation_id": conversation_id,
+            "sender_id": sender_id,
+            "body": "Product shared",
+            "message_type": "product",
+            "shared_product_snapshot": snapshot,
+        }
+        data = self._rows(
+            self.client.table(self.MESSAGES_TABLE)
+            .insert(payload)
+            .select(self.MESSAGE_FIELDS)
+            .execute(),
+            description="created product share message",
+        )
+
+        if len(data) != 1:
+            raise RuntimeError(
+                "Supabase did not confirm product share creation."
             )
 
         message = data[0]
