@@ -239,12 +239,12 @@ export default function SellerProductDashboard() {
     }
   }
 
-  const fieldClass = 'mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#15803D] focus:ring-2 focus:ring-green-100'
+  const fieldClass = 'mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#075E46] focus:ring-2 focus:ring-green-100'
 
   return (
     <section className="mt-7 border-t border-gray-200 pt-7">
       <div>
-        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#15803D]">Seller workspace</p>
+        <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#075E46]">Seller workspace</p>
         <h3 className="mt-2 text-xl font-bold text-gray-900">Your products</h3>
         <p className="mt-1 text-sm leading-6 text-gray-500">
           Create drafts, add product photos, and publish listings for buyers worldwide.
@@ -289,12 +289,12 @@ export default function SellerProductDashboard() {
             <span className="text-xs font-semibold text-gray-600">
               Product photo {editingId ? '(optional)' : '(recommended)'}
             </span>
-            <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setImageFile(e.target.files?.[0] ?? null)} className="mt-2 block w-full text-sm text-gray-600 file:mr-3 file:rounded-lg file:border-0 file:bg-green-50 file:px-4 file:py-2 file:text-xs file:font-semibold file:text-[#166534]" />
+            <input type="file" accept="image/jpeg,image/png,image/webp" onChange={(e) => setImageFile(e.target.files?.[0] ?? null)} className="mt-2 block w-full text-sm text-gray-600 file:mr-3 file:rounded-lg file:border-0 file:bg-green-50 file:px-4 file:py-2 file:text-xs file:font-semibold file:text-[#075E46]" />
             <span className="mt-1 block text-xs text-gray-400">JPEG, PNG or WebP. Maximum 5 MiB per image. You can add more images after saving.</span>
           </label>
         </div>
         <div className="mt-5 flex flex-wrap gap-2">
-          <button type="submit" disabled={saving} className="rounded-xl bg-[#15803D] px-5 py-3 text-sm font-semibold text-white hover:bg-[#166534] disabled:opacity-50">
+          <button type="submit" disabled={saving} className="rounded-xl bg-[#075E46] px-5 py-3 text-sm font-semibold text-white hover:bg-[#064E3B] disabled:opacity-50">
             {saving ? 'Saving...' : editingId ? 'Save changes' : 'Create draft'}
           </button>
           {editingId && (
@@ -368,7 +368,7 @@ export default function SellerProductDashboard() {
                       </label>
                     )}
                     {product.status === 'draft' && (
-                      <button type="button" disabled={actionId === `${product.product_id}:publish` || product.images.length === 0} onClick={() => void productAction(product, 'publish')} className="rounded-lg bg-[#15803D] px-3 py-2 text-xs font-semibold text-white hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-40">
+                      <button type="button" disabled={actionId === `${product.product_id}:publish` || product.images.length === 0} onClick={() => void productAction(product, 'publish')} className="rounded-lg bg-[#075E46] px-3 py-2 text-xs font-semibold text-white hover:bg-[#064E3B] disabled:cursor-not-allowed disabled:opacity-40">
                         {actionId === `${product.product_id}:publish` ? 'Publishing...' : 'Publish'}
                       </button>
                     )}

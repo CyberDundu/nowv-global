@@ -2002,7 +2002,7 @@ function MessagingWorkspace({
               key={call.call_id}
               className="overflow-hidden rounded-3xl border border-green-100 bg-white/95 p-5 shadow-[0_20px_60px_rgba(23,23,23,0.18)] backdrop-blur-xl"
             >
-              <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#15803D]">
+              <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#075E46]">
                 Incoming {call.call_type} call
               </p>
               <p className="mt-2 text-lg font-bold tracking-tight text-[#171717]">
@@ -2018,7 +2018,7 @@ function MessagingWorkspace({
                   type="button"
                   disabled={callActionBusy || Boolean(activeCall) || Boolean(outgoingCall)}
                   onClick={() => void respondToCall(call, 'accept')}
-                  className="flex-1 rounded-full bg-[#15803D] px-4 py-3 text-sm font-bold text-white shadow-md shadow-green-200 transition hover:bg-[#166534] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex-1 rounded-full bg-[#075E46] px-4 py-3 text-sm font-bold text-white shadow-md shadow-green-200 transition hover:bg-[#064E3B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Accept
                 </button>
@@ -2104,7 +2104,7 @@ function MessagingWorkspace({
             title="Chats"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'chats'
-                ? 'bg-[#15803D] text-white'
+                ? 'bg-[#075E46] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2117,7 +2117,7 @@ function MessagingWorkspace({
             title="Find people"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'people'
-                ? 'bg-[#15803D] text-white'
+                ? 'bg-[#075E46] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2134,7 +2134,7 @@ function MessagingWorkspace({
             title="Marketplace"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'marketplace'
-                ? 'bg-[#15803D] text-white'
+                ? 'bg-[#075E46] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2151,7 +2151,7 @@ function MessagingWorkspace({
             title="My Shop"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'shop'
-                ? 'bg-[#15803D] text-white'
+                ? 'bg-[#075E46] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2164,7 +2164,7 @@ function MessagingWorkspace({
             title="Profile"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'profile'
-                ? 'bg-[#15803D] text-white'
+                ? 'bg-[#075E46] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -2225,8 +2225,8 @@ function MessagingWorkspace({
                 }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
                   view === 'marketplace'
-                    ? 'bg-[#15803D] text-white'
-                    : 'bg-green-50 text-[#15803D] hover:bg-green-100'
+                    ? 'bg-[#075E46] text-white'
+                    : 'bg-green-50 text-[#075E46] hover:bg-green-100'
                 }`}
               >
                 Marketplace
@@ -2240,8 +2240,8 @@ function MessagingWorkspace({
                 }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
                   view === 'shop'
-                    ? 'bg-[#15803D] text-white'
-                    : 'bg-green-50 text-[#15803D] hover:bg-green-100'
+                    ? 'bg-[#075E46] text-white'
+                    : 'bg-green-50 text-[#075E46] hover:bg-green-100'
                 }`}
               >
                 My Shop
@@ -2252,7 +2252,7 @@ function MessagingWorkspace({
                   setView('people')
                   setSearchQuery('')
                 }}
-                className="rounded-lg bg-green-50 px-3 py-2 text-xs font-semibold text-[#15803D] transition hover:bg-green-100"
+                className="rounded-lg bg-green-50 px-3 py-2 text-xs font-semibold text-[#075E46] transition hover:bg-green-100"
               >
                 + New chat
               </button>
@@ -2337,7 +2337,7 @@ function MessagingWorkspace({
                       {user.username ? `@${user.username}` : user.nowv_id}
                     </p>
                   </div>
-                  <span className="text-lg text-[#15803D]">＋</span>
+                  <span className="text-lg text-[#075E46]">＋</span>
                 </button>
               ))}
               {creatingConversation && (
@@ -2381,7 +2381,7 @@ function MessagingWorkspace({
                     onChange={(event) =>
                       setProfileDisplayName(event.target.value)
                     }
-                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#15803D]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#075E46]"
                   />
                 </div>
 
@@ -2411,7 +2411,7 @@ function MessagingWorkspace({
                     onChange={(event) =>
                       setProfilePreferredLang(event.target.value)
                     }
-                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#15803D]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#075E46]"
                   >
                     {!SUPPORTED_LANGUAGES.includes(
                       profilePreferredLang as (typeof SUPPORTED_LANGUAGES)[number]
@@ -2443,7 +2443,7 @@ function MessagingWorkspace({
                 <button
                   type="submit"
                   disabled={profileSaving}
-                  className="w-full rounded-xl bg-[#15803D] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="w-full rounded-xl bg-[#075E46] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#064E3B] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {profileSaving ? 'Saving...' : 'Save profile'}
                 </button>
@@ -2561,13 +2561,13 @@ function MessagingWorkspace({
                           : 'NowV member'}
                       </p>
                       {(conversation.unread_count ?? 0) > 0 && (
-                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#15803D] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#075E46] px-1.5 py-0.5 text-[10px] font-bold text-white">
                           {conversation.unread_count}
                         </span>
                       )}
                     </div>
                     {selected && (
-                      <span className="h-2 w-2 rounded-full bg-[#15803D]" />
+                      <span className="h-2 w-2 rounded-full bg-[#075E46]" />
                     )}
                   </button>
                 )
@@ -2595,7 +2595,7 @@ function MessagingWorkspace({
               type="button"
               onClick={onLogout}
               disabled={isSubmitting}
-              className="text-xs font-semibold text-gray-400 hover:text-[#15803D] disabled:opacity-50 sm:hidden"
+              className="text-xs font-semibold text-gray-400 hover:text-[#075E46] disabled:opacity-50 sm:hidden"
             >
               Sign out
             </button>
@@ -2695,7 +2695,7 @@ function MessagingWorkspace({
                   peerTyping.isTyping ? (
                     <span
                       role="status"
-                      className="inline-flex items-center gap-1 font-semibold text-[#15803D]"
+                      className="inline-flex items-center gap-1 font-semibold text-[#075E46]"
                     >
                       Typing
                       <span className="inline-flex items-center gap-0.5">
@@ -2715,7 +2715,7 @@ function MessagingWorkspace({
                 onClick={() => void startCall('voice')}
                 title="Start voice call"
                 aria-label="Start voice call"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-green-100 bg-green-50 text-[#15803D] shadow-sm transition hover:border-[#15803D] hover:bg-[#15803D] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-100 disabled:bg-gray-50 disabled:text-gray-300 disabled:shadow-none"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-gray-300 bg-transparent text-gray-900 shadow-none transition hover:border-[#075E46] hover:bg-[#075E46] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#075E46] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-transparent disabled:text-gray-300 disabled:shadow-none"
               >
                 <svg
                   aria-hidden="true"
@@ -2736,7 +2736,7 @@ function MessagingWorkspace({
                 onClick={() => void startCall('video')}
                 title="Start video call"
                 aria-label="Start video call"
-                className="flex h-10 w-10 items-center justify-center rounded-full border border-green-100 bg-green-50 text-[#15803D] shadow-sm transition hover:border-[#15803D] hover:bg-[#15803D] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-100 disabled:bg-gray-50 disabled:text-gray-300 disabled:shadow-none"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-gray-300 bg-transparent text-gray-900 shadow-none transition hover:border-[#075E46] hover:bg-[#075E46] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#075E46] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-transparent disabled:text-gray-300 disabled:shadow-none"
               >
                 <svg
                   aria-hidden="true"
@@ -2832,7 +2832,7 @@ function MessagingWorkspace({
 
               {!messagesLoading && messages.length === 0 && conversationCalls.length === 0 && (
                 <div className="flex flex-1 flex-col items-center justify-center py-10 text-center">
-                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-2xl text-[#15803D] shadow-sm">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-2xl text-[#075E46] shadow-sm">
                     ✦
                   </div>
                   <h3 className="mt-5 text-lg font-bold text-gray-800">
@@ -2882,9 +2882,13 @@ function MessagingWorkspace({
                           <span
                             aria-hidden="true"
                             className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
-                              isMine
-                                ? 'bg-black/20 text-white'
-                                : 'bg-green-50 text-[#15803D]'
+                              isMine ? 'bg-black/20' : 'bg-green-50'
+                            } ${
+                              isMissed
+                                ? 'text-red-600'
+                                : isMine
+                                  ? 'text-white'
+                                  : 'text-[#075E46]'
                             }`}
                           >
                             <svg
@@ -2957,7 +2961,7 @@ function MessagingWorkspace({
                         onTouchCancel={clearMessageLongPress}
                         className={`relative max-w-[85%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
                           isMine
-                            ? 'rounded-br-md bg-[#171717] text-white'
+                            ? 'rounded-br-md bg-[#075E46] text-white'
                             : 'rounded-bl-md border border-gray-100 bg-white text-gray-800'
                         }`}
                       >
@@ -3250,7 +3254,7 @@ function MessagingWorkspace({
                           <div className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-xs ${
                             isMine
                               ? 'border-white/40 bg-white/10 text-white/75'
-                              : 'border-[#15803D] bg-gray-50 text-gray-600'
+                              : 'border-[#075E46] bg-gray-50 text-gray-600'
                           }`}>
                             <p className="font-semibold">Reply</p>
                             <p className="truncate">
@@ -3366,7 +3370,7 @@ function MessagingWorkspace({
                           key={conversation.conversation_id}
                           type="button"
                           onClick={() => void forwardMessageTo(forwardingMessage, conversation)}
-                          className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#15803D]"
+                          className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#075E46]"
                         >
                           {conversation.other_user.display_name}
                         </button>
@@ -3398,14 +3402,14 @@ function MessagingWorkspace({
                     maxLength={2000}
                     placeholder="Add a caption (optional)"
                     aria-label="Attachment caption"
-                    className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#15803D]"
+                    className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#075E46]"
                   />
 
                   <button
                     type="button"
                     onClick={() => void sendAttachment()}
                     disabled={attachmentSending || sending || isRecording || voiceSending}
-                    className="rounded-lg bg-[#15803D] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                    className="rounded-lg bg-[#075E46] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
                   >
                     {attachmentSending
                       ? 'Uploading...'
@@ -3467,7 +3471,7 @@ function MessagingWorkspace({
                   maxLength={4000}
                   placeholder="Write a message..."
                   aria-label="Write a message"
-                  className="max-h-32 min-h-[48px] min-w-0 flex-1 resize-y rounded-xl border border-gray-200 bg-[#f7f7f5] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-gray-400 focus:border-[#15803D] focus:ring-4 focus:ring-[#15803D]/10"
+                  className="max-h-32 min-h-[48px] min-w-0 flex-1 resize-y rounded-xl border border-gray-200 bg-[#f7f7f5] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-gray-400 focus:border-[#075E46] focus:ring-4 focus:ring-[#075E46]/10"
                 />
                 <button
                   type="button"
@@ -3502,7 +3506,7 @@ function MessagingWorkspace({
                       ? 'animate-pulse border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
                       : voiceSending
                         ? 'border-gray-200 bg-gray-100 text-gray-400'
-                        : 'border-green-100 bg-green-50 text-[#15803D] hover:border-[#15803D] hover:bg-[#15803D] hover:text-white'
+                        : 'border-green-100 bg-green-50 text-[#075E46] hover:border-[#075E46] hover:bg-[#075E46] hover:text-white'
                   }`}
                 >
                   {isRecording ? (
@@ -3545,7 +3549,7 @@ function MessagingWorkspace({
                 <button
                   type="submit"
                   disabled={!draft.trim() || sending || isRecording || voiceSending || attachmentSending}
-                  className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-[#15803D] px-5 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-[#075E46] px-5 text-sm font-semibold text-white transition hover:bg-[#064E3B] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {sending ? 'Sending...' : 'Send'}
                   <span aria-hidden="true">➤</span>
@@ -3564,7 +3568,7 @@ function MessagingWorkspace({
           <div className="flex flex-1 items-center justify-center p-8 text-center">
             <div className="max-w-md">
               <NowVSymbol />
-              <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[#15803D]">
+              <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[#075E46]">
                 Communication without boundaries
               </p>
               <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">
@@ -3577,7 +3581,7 @@ function MessagingWorkspace({
               <button
                 type="button"
                 onClick={() => setView('people')}
-                className="mt-7 rounded-xl bg-[#15803D] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#166534]"
+                className="mt-7 rounded-xl bg-[#075E46] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#064E3B]"
               >
                 Find people
               </button>
