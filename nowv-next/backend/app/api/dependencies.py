@@ -33,6 +33,35 @@ def _create_product_image_storage():
     return SupabaseProductImageStorage(storage_client)
 
 
+
+@lru_cache(maxsize=1)
+def _create_voice_storage():
+    from app.services.voice_storage import (
+        PrivateVoiceStorage,
+        SupabaseVoiceStorage,
+    )
+
+    # Local development and tests retain their existing filesystem storage.
+    if settings.environment != "production":
+        return PrivateVoiceStorage()
+
+    if not settings.supabase_configured:
+        raise RuntimeError("Supabase voice storage is not configured.")
+
+    from supabase import create_client
+
+    try:
+        storage_client = create_client(
+            settings.supabase_url,
+            settings.supabase_service_key.get_secret_value(),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "Supabase voice storage is unavailable."
+        ) from exc
+
+    return SupabaseVoiceStorage(storage_client)
+
 def get_product_image_storage():
     try:
         return _create_product_image_storage()
@@ -121,6 +150,7 @@ def get_messaging_service():
         speech = GTTSpeechService()
         return MessagingService(
             repository,
+            voice_storage=_create_voice_storage(),
             translation_service=translator,
             speech_service=speech,
         )
@@ -128,6 +158,31 @@ def get_messaging_service():
         raise HTTPException(
             status_code=503,
             detail="Messaging service is not configured.",
+        ) from exc
+
+
+
+def get_calling_service():
+    from app.repositories.supabase_calling import SupabaseCallingRepository
+    from app.services.calling import (
+        CallingService,
+        LiveKitRoomManager,
+        LiveKitTokenService,
+    )
+
+    try:
+        repository = SupabaseCallingRepository(get_supabase_client())
+        return CallingService(
+            repository,
+            LiveKitTokenService(settings),
+            LiveKitRoomManager(settings),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Calling service is temporarily unavailable.",
         ) from exc
 
 

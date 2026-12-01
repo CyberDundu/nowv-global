@@ -672,6 +672,54 @@ def test_record_presence_calls_rpc_with_authenticated_identity():
     )]
 
 
+def test_set_typing_status_calls_authenticated_rpc():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_set_conversation_typing"] = None
+
+    assert repository.set_typing_status(
+        conversation_id=CONVERSATION_ID,
+        user_id=USER_ID,
+        is_typing=True,
+    ) is None
+    assert client.rpc_calls == [(
+        "nowv_set_conversation_typing",
+        {
+            "p_conversation_id": CONVERSATION_ID,
+            "p_user_id": USER_ID,
+            "p_is_typing": True,
+        },
+    )]
+
+
+def test_is_peer_typing_returns_boolean_from_rpc():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_is_peer_typing"] = True
+
+    assert repository.is_peer_typing(
+        conversation_id=CONVERSATION_ID,
+        user_id=USER_ID,
+    ) is True
+    assert client.rpc_calls == [(
+        "nowv_is_peer_typing",
+        {
+            "p_conversation_id": CONVERSATION_ID,
+            "p_user_id": USER_ID,
+        },
+    )]
+
+
+def test_is_peer_typing_rejects_invalid_rpc_result():
+    repository, client = make_repository()
+    client.rpc_responses["nowv_is_peer_typing"] = "true"
+
+    import pytest
+    with pytest.raises(RuntimeError, match="invalid typing status"):
+        repository.is_peer_typing(
+            conversation_id=CONVERSATION_ID,
+            user_id=USER_ID,
+        )
+
+
 def test_list_incoming_messages_establishes_initial_baseline():
     repository, client = make_repository()
     client.rpc_responses["nowv_get_incoming_messages"] = {

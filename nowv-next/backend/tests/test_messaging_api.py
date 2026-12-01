@@ -49,6 +49,8 @@ class FakeMessagingService:
             "messages": [],
         }
         self.presence_calls = []
+        self.typing_calls = []
+        self.typing_result = False
         self.read_calls = []
         self.read_error = None
         self.voice_send_calls = []
@@ -152,6 +154,13 @@ class FakeMessagingService:
 
     def record_presence(self, **kwargs):
         self.presence_calls.append(kwargs)
+
+    def set_typing_status(self, **kwargs):
+        self.typing_calls.append({"action": "set", **kwargs})
+
+    def get_peer_typing_status(self, **kwargs):
+        self.typing_calls.append({"action": "get", **kwargs})
+        return self.typing_result
 
     def mark_conversation_read(self, **kwargs):
         self.read_calls.append(kwargs)
@@ -635,6 +644,45 @@ def test_record_presence_uses_authenticated_user_and_returns_204(client):
     assert response.status_code == 204
     assert response.content == b""
     assert service.presence_calls == [{"current_user_id": USER_ID}]
+
+
+def test_set_conversation_typing_uses_authenticated_user(client):
+    test_client, service = client
+    response = test_client.post(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/typing",
+        json={"is_typing": True},
+    )
+    assert response.status_code == 204
+    assert service.typing_calls == [{
+        "action": "set",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "is_typing": True,
+    }]
+
+
+def test_get_conversation_typing_returns_peer_status(client):
+    test_client, service = client
+    service.typing_result = True
+
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/typing"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"is_typing": True}
+    assert service.typing_calls == [{
+        "action": "get",
+        "current_user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+    }]
+
+
+def test_conversation_typing_rejects_invalid_uuid(client):
+    test_client, service = client
+    response = test_client.get("/api/v1/messaging/conversations/invalid/typing")
+    assert response.status_code == 422
+    assert service.typing_calls == []
 
 
 def test_mark_conversation_read_uses_authenticated_user_and_returns_204(client):

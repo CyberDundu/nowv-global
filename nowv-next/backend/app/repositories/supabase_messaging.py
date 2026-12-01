@@ -367,6 +367,41 @@ class SupabaseMessagingRepository:
         # The SQL function returns VOID; RPC completion confirms success.
         self._data(response)
 
+    def set_typing_status(
+        self,
+        *,
+        conversation_id: str,
+        user_id: str,
+        is_typing: bool,
+    ) -> None:
+        response = self.client.rpc(
+            "nowv_set_conversation_typing",
+            {
+                "p_conversation_id": conversation_id,
+                "p_user_id": user_id,
+                "p_is_typing": is_typing,
+            },
+        ).execute()
+        self._data(response)
+
+    def is_peer_typing(
+        self,
+        *,
+        conversation_id: str,
+        user_id: str,
+    ) -> bool:
+        response = self.client.rpc(
+            "nowv_is_peer_typing",
+            {
+                "p_conversation_id": conversation_id,
+                "p_user_id": user_id,
+            },
+        ).execute()
+        result = self._data(response)
+        if type(result) is not bool:
+            raise RuntimeError("Supabase returned an invalid typing status.")
+        return result
+
     @staticmethod
     def _private_storage_path(value: Any, conversation_id: str) -> str | None:
         """Validate that a private object path stays inside its conversation."""

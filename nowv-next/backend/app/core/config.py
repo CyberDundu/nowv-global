@@ -31,6 +31,8 @@ class Settings(BaseSettings):
                 "127.0.0.1:3000",
                 "localhost:5173",
                 "127.0.0.1:5173",
+                "localhost:5174",
+                "127.0.0.1:5174",
             )
         ]
     )
@@ -38,6 +40,11 @@ class Settings(BaseSettings):
     # Server-side Supabase credentials.
     supabase_url: str | None = None
     supabase_service_key: SecretStr | None = Field(default=None, repr=False)
+
+    # Server-side LiveKit credentials for real-time voice and video calls.
+    livekit_url: str | None = None
+    livekit_api_key: SecretStr | None = Field(default=None, repr=False)
+    livekit_api_secret: SecretStr | None = Field(default=None, repr=False)
     # Optional server-side Gemini integration.
     gemini_api_key: SecretStr | None = Field(
         default=None,
@@ -94,6 +101,14 @@ class Settings(BaseSettings):
     @property
     def supabase_configured(self) -> bool:
         return bool(self.supabase_url and self.supabase_service_key)
+
+    @property
+    def livekit_configured(self) -> bool:
+        return all((
+            self.livekit_url,
+            self.livekit_api_key,
+            self.livekit_api_secret,
+        ))
 
     @property
     def gemini_configured(self) -> bool:
@@ -201,6 +216,51 @@ class Settings(BaseSettings):
             if self.environment == "production" and parsed.scheme != "https":
                 raise ValueError(
                     "Production Supabase URL must use HTTPS."
+                )
+
+        livekit_values = (
+            self.livekit_url,
+            self.livekit_api_key,
+            self.livekit_api_secret,
+        )
+        if any(value is not None for value in livekit_values) and not all(
+            value is not None for value in livekit_values
+        ):
+            raise ValueError(
+                "LiveKit URL, API key and API secret must be configured together."
+            )
+
+        if self.livekit_url is not None:
+            parsed_livekit_url = urlsplit(self.livekit_url)
+            if (
+                parsed_livekit_url.scheme not in {"ws", "wss"}
+                or not parsed_livekit_url.hostname
+                or parsed_livekit_url.username is not None
+                or parsed_livekit_url.password is not None
+                or parsed_livekit_url.path not in {"", "/"}
+                or parsed_livekit_url.query
+                or parsed_livekit_url.fragment
+            ):
+                raise ValueError("LiveKit URL must be a valid WS(S) endpoint.")
+
+            if (
+                self.environment == "production"
+                and parsed_livekit_url.scheme != "wss"
+            ):
+                raise ValueError(
+                    "Production LiveKit URL must use secure WSS."
+                )
+
+        if self.livekit_api_key is not None:
+            if not self.livekit_api_key.get_secret_value().strip():
+                raise ValueError("LiveKit API key cannot be empty.")
+
+        if self.livekit_api_secret is not None:
+            if len(
+                self.livekit_api_secret.get_secret_value().encode("utf-8")
+            ) < 32:
+                raise ValueError(
+                    "LiveKit API secret must be at least 32 bytes."
                 )
 
         if self.environment == "production" and not self.email_delivery_configured:

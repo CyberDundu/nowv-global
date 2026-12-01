@@ -53,6 +53,8 @@ class FakeMessagingRepository:
         self.created_message = None
         self.read_calls = []
         self.presence_calls = []
+        self.typing_calls = []
+        self.typing_result = False
         self.read_result = True
         self.incoming_calls = []
         self.incoming_result = {
@@ -216,6 +218,13 @@ class FakeMessagingRepository:
 
     def record_presence(self, *, user_id):
         self.presence_calls.append({"user_id": user_id})
+
+    def set_typing_status(self, **kwargs):
+        self.typing_calls.append({"action": "set", **kwargs})
+
+    def is_peer_typing(self, **kwargs):
+        self.typing_calls.append({"action": "get", **kwargs})
+        return self.typing_result
 
     def list_incoming_messages(
         self,
@@ -902,6 +911,53 @@ def test_record_presence_uses_authenticated_user(setup):
     service.record_presence(current_user_id=USER_ID)
 
     assert repository.presence_calls == [{"user_id": USER_ID}]
+
+
+def test_set_typing_status_uses_authenticated_conversation_member(setup):
+    service, repository = setup
+
+    service.set_typing_status(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID.upper(),
+        is_typing=True,
+    )
+
+    assert repository.typing_calls == [{
+        "action": "set",
+        "conversation_id": CONVERSATION_ID,
+        "user_id": USER_ID,
+        "is_typing": True,
+    }]
+
+
+def test_set_typing_status_rejects_non_member(setup):
+    service, repository = setup
+
+    with pytest.raises(ConversationNotFoundError):
+        service.set_typing_status(
+            current_user_id=OTHER_USER_ID,
+            conversation_id=CONVERSATION_ID,
+            is_typing=True,
+        )
+
+    assert repository.typing_calls == []
+
+
+def test_get_peer_typing_status_uses_authenticated_member(setup):
+    service, repository = setup
+    repository.typing_result = True
+
+    result = service.get_peer_typing_status(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+    )
+
+    assert result is True
+    assert repository.typing_calls == [{
+        "action": "get",
+        "conversation_id": CONVERSATION_ID,
+        "user_id": USER_ID,
+    }]
 
 
 def test_list_incoming_messages_uses_authenticated_user_and_cursor(setup):

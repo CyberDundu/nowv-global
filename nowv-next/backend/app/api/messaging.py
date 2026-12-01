@@ -19,6 +19,7 @@ from app.api.schemas import (
     MessageReactionRequest,
     SendMessageRequest,
     ShareProductMessageRequest,
+    TypingStatusRequest,
 )
 from app.services.messaging import (
     ConversationNotFoundError,
@@ -622,6 +623,54 @@ def record_presence(
 ):
     messaging.record_presence(current_user_id=session.user_id)
     return Response(status_code=204)
+
+
+@router.post(
+    "/conversations/{conversation_id}/typing",
+    status_code=204,
+)
+def set_conversation_typing(
+    conversation_id: UUID,
+    payload: TypingStatusRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        messaging.set_typing_status(
+            current_user_id=session.user_id,
+            conversation_id=str(conversation_id),
+            is_typing=payload.is_typing,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        ) from None
+    return Response(status_code=204)
+
+
+@router.get("/conversations/{conversation_id}/typing")
+def get_conversation_typing(
+    conversation_id: UUID,
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        is_typing = messaging.get_peer_typing_status(
+            current_user_id=session.user_id,
+            conversation_id=str(conversation_id),
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        ) from None
+    return {"is_typing": is_typing}
 
 
 @router.post(

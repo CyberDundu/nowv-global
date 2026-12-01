@@ -219,7 +219,7 @@ export default function Marketplace({
             >
               ← Back to chats
             </button>
-            <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#E76B19]">
+            <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#15803D]">
               NowV Marketplace
             </p>
             <h1 className="mt-2 text-2xl font-bold tracking-tight text-gray-900 sm:text-3xl">
@@ -232,7 +232,7 @@ export default function Marketplace({
         </div>
 
         <form onSubmit={search} className="mt-7 flex gap-2">
-          <label className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 focus-within:border-[#F47721] focus-within:ring-4 focus-within:ring-orange-100">
+          <label className="flex min-w-0 flex-1 items-center gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 focus-within:border-[#15803D] focus-within:ring-4 focus-within:ring-green-100">
             <span className="text-lg text-gray-400" aria-hidden="true">⌕</span>
             <input
               type="search"
@@ -246,7 +246,7 @@ export default function Marketplace({
           </label>
           <button
             type="submit"
-            className="rounded-xl bg-[#171717] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#333]"
+            className="rounded-xl bg-[#15803D] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#166534]"
           >
             Search
           </button>
@@ -277,7 +277,7 @@ export default function Marketplace({
                   key={product.product_id}
                   type="button"
                   onClick={() => openProduct(product.product_id)}
-                  className="overflow-hidden rounded-2xl border border-gray-200 bg-white text-left transition hover:-translate-y-0.5 hover:border-orange-200 hover:shadow-md"
+                  className="overflow-hidden rounded-2xl border border-gray-200 bg-white text-left transition hover:-translate-y-0.5 hover:border-green-200 hover:shadow-md"
                 >
                   <ProductImageView
                     product={product}
@@ -337,7 +337,7 @@ export default function Marketplace({
             className="max-h-[92dvh] w-full max-w-3xl overflow-y-auto rounded-t-2xl bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-7"
           >
             <div className="flex items-center justify-between">
-              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#E76B19]">
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#15803D]">
                 Product details
               </p>
               <button
@@ -415,7 +415,7 @@ export default function Marketplace({
                           selectedProduct.product_id,
                         )
                       }
-                      className="mt-5 w-full rounded-xl bg-[#F47721] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#e76b19] disabled:opacity-50"
+                      className="mt-5 w-full rounded-xl bg-[#15803D] px-5 py-3 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:opacity-50"
                     >
                       {creatingConversation ? 'Opening chat...' : 'Message Seller & Share Product'}
                     </button>

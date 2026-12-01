@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import SellerVerification from './SellerVerification'
 import Marketplace, { type MarketplaceSeller } from './Marketplace'
+import LiveCallRoom, { type LiveKitAccessResponse } from './LiveCallRoom'
 
 type CurrentUser = {
   username: string | null
@@ -22,6 +23,19 @@ type Conversation = {
   created_at: string
   updated_at: string
   other_user: UserProfile
+}
+
+type CallRecord = {
+  call_id: string
+  conversation_id: string
+  caller_id: string
+  recipient_id?: string
+  caller_username?: string | null
+  caller_display_name?: string | null
+  call_type: 'voice' | 'video'
+  status: 'ringing' | 'accepted' | 'rejected' | 'cancelled' | 'missed' | 'ended'
+  created_at?: string
+  expires_at?: string
 }
 
 type ProductShareSnapshot = {
@@ -72,6 +86,7 @@ type ChatMessage = {
   target_language?: string | null
   translated_audio_available?: boolean
   upload_status?: 'uploading' | 'failed' | 'cancelled'
+  send_status?: 'sending' | 'failed'
   local_audio_url?: string
   reply_preview?: {
     available: boolean
@@ -90,6 +105,15 @@ type PendingVoiceUpload = {
   sourceLanguage: string
   localAudioUrl: string
   message: ChatMessage
+}
+
+type PendingTextMessage = {
+  body: string
+  conversationId: string
+  sourceLanguage: string
+  replyToMessageId: string | null
+  message: ChatMessage
+  inFlight: boolean
 }
 
 const SUPPORTED_LANGUAGES = [
@@ -112,6 +136,39 @@ type IncomingMessage = ChatMessage & {
 }
 
 type View = 'chats' | 'people' | 'profile' | 'shop' | 'marketplace'
+
+type TimelineItem =
+  | { kind: 'message'; timestamp: number; message: ChatMessage }
+  | { kind: 'call'; timestamp: number; call: CallRecord }
+
+function buildTimelineItems(
+  messages: ChatMessage[],
+  calls: CallRecord[],
+  conversationId: string,
+): TimelineItem[] {
+  const items: TimelineItem[] = [
+    ...messages.map((message): TimelineItem => {
+      const parsed = Date.parse(message.created_at)
+      return {
+        kind: 'message',
+        timestamp: Number.isFinite(parsed) ? parsed : 0,
+        message,
+      }
+    }),
+    ...calls
+      .filter((call) => call.conversation_id === conversationId)
+      .map((call): TimelineItem => {
+        const parsed = Date.parse(call.created_at ?? '')
+        return {
+          kind: 'call',
+          timestamp: Number.isFinite(parsed) ? parsed : 0,
+          call,
+        }
+      }),
+  ]
+
+  return items.sort((a, b) => a.timestamp - b.timestamp)
+}
 
 function formatDuration(milliseconds?: number | null): string {
   const seconds = Math.floor(Math.max(0, milliseconds ?? 0) / 1000)
@@ -218,6 +275,24 @@ function MessagingWorkspace({
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversation, setSelectedConversation] =
     useState<Conversation | null>(null)
+  const [incomingCalls, setIncomingCalls] = useState<CallRecord[]>([])
+  const [conversationCalls, setConversationCalls] = useState<CallRecord[]>([])
+  const [peerTyping, setPeerTyping] = useState<{
+    conversationId: string
+    isTyping: boolean
+  } | null>(null)
+  const [outgoingCall, setOutgoingCall] = useState<CallRecord | null>(null)
+  const [activeCall, setActiveCall] = useState<CallRecord | null>(null)
+  const [callActionBusy, setCallActionBusy] = useState(false)
+  const [callNotice, setCallNotice] = useState('')
+  const fetchLiveKitAccess = useCallback(
+    (callId: string) =>
+      apiRequest<LiveKitAccessResponse>(
+        `/api/v1/calls/${callId}/token`,
+        { method: 'POST' }
+      ),
+    []
+  )
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<UserProfile[]>([])
@@ -270,7 +345,11 @@ function MessagingWorkspace({
   const voiceStreamRef = useRef<MediaStream | null>(null)
   const recordingStartedAtRef = useRef<number>(0)
   const recordingLimitRef = useRef<number | null>(null)
+  const typingConversationRef = useRef<string | null>(null)
+  const typingHeartbeatRef = useRef<number | null>(null)
+  const typingIdleTimeoutRef = useRef<number | null>(null)
   const pendingVoiceUploadsRef = useRef(new Map<string, PendingVoiceUpload>())
+  const pendingTextMessagesRef = useRef(new Map<string, PendingTextMessage>())
   const voiceUploadControllerRef = useRef<{
     messageId: string
     controller: AbortController
@@ -292,6 +371,34 @@ function MessagingWorkspace({
 
   const selectedConversationId =
     selectedConversation?.conversation_id ?? null
+
+  // Clear the previous conversation's typing state when switching chats.
+  useEffect(() => {
+    return () => {
+      const conversationId = typingConversationRef.current
+
+      if (typingHeartbeatRef.current !== null) {
+        window.clearInterval(typingHeartbeatRef.current)
+        typingHeartbeatRef.current = null
+      }
+      if (typingIdleTimeoutRef.current !== null) {
+        window.clearTimeout(typingIdleTimeoutRef.current)
+        typingIdleTimeoutRef.current = null
+      }
+
+      typingConversationRef.current = null
+
+      if (conversationId) {
+        void apiRequest<void>(
+          `/api/v1/messaging/conversations/${conversationId}/typing`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ is_typing: false }),
+          },
+        ).catch(() => undefined)
+      }
+    }
+  }, [selectedConversationId])
 
   // Release microphone and attachment preview resources on unmount.
   useEffect(() => {
@@ -415,6 +522,89 @@ function MessagingWorkspace({
       )
     })
   }
+
+  // Poll call invitations independently of the currently selected workspace view.
+  useEffect(() => {
+    let active = true
+    let inFlight = false
+
+    async function refreshCalls() {
+      if (inFlight) return
+      inFlight = true
+
+      try {
+        const data = await apiRequest<{ calls: CallRecord[] }>(
+          '/api/v1/calls/incoming'
+        )
+        if (active) setIncomingCalls(data.calls)
+      } catch {
+        // Preserve the last successful invitation list during temporary failures.
+      }
+
+      if (active && selectedConversationId) {
+        try {
+          const callData = await apiRequest<{ calls: CallRecord[] }>(
+            `/api/v1/calls/conversations/${selectedConversationId}`
+          )
+          if (active) {
+            setConversationCalls(
+              callData.calls.filter((call) =>
+                ['missed', 'rejected', 'cancelled', 'ended'].includes(call.status)
+              )
+            )
+          }
+        } catch {
+          // Keep the last successful call history during temporary failures.
+        }
+      }
+      if (active && outgoingCall?.call_id) {
+        try {
+          const data = await apiRequest<{ call: CallRecord }>(
+            `/api/v1/calls/${outgoingCall.call_id}`
+          )
+          if (active && data.call.status !== 'ringing') {
+            setOutgoingCall(null)
+            if (data.call.status === 'accepted') {
+              setActiveCall(data.call)
+              setCallNotice(
+                'The call was accepted. Connecting audio/video…'
+              )
+            } else {
+              setCallNotice(
+                `The call invitation ${data.call.status}.`
+              )
+            }
+          }
+        } catch {
+          // Keep the outgoing invitation visible if its status cannot be refreshed.
+        }
+      }
+
+      if (active && activeCall?.call_id) {
+        try {
+          const data = await apiRequest<{ call: CallRecord }>(
+            `/api/v1/calls/${activeCall.call_id}`
+          )
+          if (active && data.call.status !== 'accepted') {
+            setActiveCall(null)
+            setCallNotice(`The call ${data.call.status}.`)
+          }
+        } catch {
+          // Retain the active call controls during temporary network failures.
+        }
+      }
+
+      inFlight = false
+    }
+
+    void refreshCalls()
+    const interval = window.setInterval(() => void refreshCalls(), 3000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [outgoingCall?.call_id, activeCall?.call_id, selectedConversationId])
 
   // Load the user's inbox when the workspace opens.
   useEffect(() => {
@@ -602,6 +792,12 @@ function MessagingWorkspace({
               .map((pending) => pending.message)
               .filter((message) => !serverMessageIds.has(message.message_id))
 
+            const localPendingTextMessages = pendingTextMessagesFor(
+              selectedConversationId ?? '',
+              selectedConversation?.other_user.nowv_id ?? '',
+              data.messages,
+            )
+
             for (const message of data.messages) {
               pendingProductShareMessagesRef.current.delete(message.message_id)
             }
@@ -617,6 +813,7 @@ function MessagingWorkspace({
             return [
               ...data.messages,
               ...localPendingMessages,
+              ...localPendingTextMessages,
               ...pendingProductMessages,
             ]
           })
@@ -662,6 +859,25 @@ function MessagingWorkspace({
           firstLoad = false
         }
       }
+
+      // Load call history independently so a call-history failure never
+      // prevents the conversation messages from loading.
+      if (active) {
+        try {
+          const callData = await apiRequest<{ calls: CallRecord[] }>(
+            `/api/v1/calls/conversations/${selectedConversationId}`
+          )
+          if (active) {
+            setConversationCalls(
+              callData.calls.filter((call) =>
+                ['missed', 'rejected', 'cancelled', 'ended'].includes(call.status)
+              )
+            )
+          }
+        } catch {
+          // Keep the chat usable if call history is temporarily unavailable.
+        }
+      }
     }
 
     void loadMessages()
@@ -679,6 +895,45 @@ function MessagingWorkspace({
     selectedConversation?.other_user.nowv_id,
     selectedConversation?.other_user.display_name,
   ])
+
+  // Poll the other participant's typing status while this chat is open.
+  useEffect(() => {
+    if (!selectedConversationId) return
+
+    const conversationId = selectedConversationId
+    let active = true
+
+    async function refreshPeerTyping() {
+      try {
+        const result = await apiRequest<{ is_typing: boolean }>(
+          `/api/v1/messaging/conversations/${selectedConversationId}/typing`,
+        )
+        if (active) {
+          setPeerTyping({
+            conversationId,
+            isTyping: result.is_typing,
+          })
+        }
+      } catch {
+        if (active) {
+          setPeerTyping({
+            conversationId,
+            isTyping: false,
+          })
+        }
+      }
+    }
+
+    void refreshPeerTyping()
+    const interval = window.setInterval(() => {
+      void refreshPeerTyping()
+    }, 2000)
+
+    return () => {
+      active = false
+      window.clearInterval(interval)
+    }
+  }, [selectedConversationId])
 
   // Follow new messages only while the reader is near the bottom.
   useEffect(() => {
@@ -748,6 +1003,7 @@ function MessagingWorkspace({
       )
 
       setMessages([])
+      setConversationCalls([])
       setSelectedConversation(data.conversation)
       setSearchQuery('')
       setSearchResults([])
@@ -949,16 +1205,192 @@ function MessagingWorkspace({
     }
   }
 
+  function stopTypingStatus(conversationId?: string) {
+    const activeConversationId = typingConversationRef.current
+    if (
+      !activeConversationId ||
+      (conversationId && activeConversationId !== conversationId)
+    ) return
+
+    if (typingHeartbeatRef.current !== null) {
+      window.clearInterval(typingHeartbeatRef.current)
+      typingHeartbeatRef.current = null
+    }
+    if (typingIdleTimeoutRef.current !== null) {
+      window.clearTimeout(typingIdleTimeoutRef.current)
+      typingIdleTimeoutRef.current = null
+    }
+
+    typingConversationRef.current = null
+
+    void apiRequest<void>(
+      `/api/v1/messaging/conversations/${activeConversationId}/typing`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ is_typing: false }),
+      },
+    ).catch(() => undefined)
+  }
+
+  function indicateTyping(conversationId: string) {
+    if (typingConversationRef.current !== conversationId) {
+      stopTypingStatus()
+      typingConversationRef.current = conversationId
+
+      void apiRequest<void>(
+        `/api/v1/messaging/conversations/${conversationId}/typing`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ is_typing: true }),
+        },
+      ).catch(() => undefined)
+
+      typingHeartbeatRef.current = window.setInterval(() => {
+        if (typingConversationRef.current !== conversationId) return
+
+        void apiRequest<void>(
+          `/api/v1/messaging/conversations/${conversationId}/typing`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ is_typing: true }),
+          },
+        ).catch(() => undefined)
+      }, 2500)
+    }
+
+    if (typingIdleTimeoutRef.current !== null) {
+      window.clearTimeout(typingIdleTimeoutRef.current)
+    }
+
+    typingIdleTimeoutRef.current = window.setTimeout(() => {
+      stopTypingStatus(conversationId)
+    }, 4500)
+  }
+
+  function pendingTextMessagesFor(
+    conversationId: string,
+    otherUserId: string,
+    serverMessages: ChatMessage[],
+  ): ChatMessage[] {
+    const pendingMessages: ChatMessage[] = []
+
+    for (const [localId, pending] of pendingTextMessagesRef.current) {
+      if (pending.conversationId !== conversationId) continue
+
+      const localTimestamp = Date.parse(pending.message.created_at)
+      const matchingServerMessage = otherUserId
+        ? serverMessages.find((message) => {
+            const serverTimestamp = Date.parse(message.created_at)
+            return (
+              message.sender_id !== otherUserId &&
+              message.message_type === 'text' &&
+              message.body === pending.body &&
+              Number.isFinite(localTimestamp) &&
+              Number.isFinite(serverTimestamp) &&
+              Math.abs(serverTimestamp - localTimestamp) < 30000
+            )
+          })
+        : undefined
+
+      if (matchingServerMessage) {
+        pendingTextMessagesRef.current.delete(localId)
+      } else {
+        pendingMessages.push(pending.message)
+      }
+    }
+
+    return pendingMessages
+  }
+
+  async function sendPendingTextMessage(localMessageId: string) {
+    const pending = pendingTextMessagesRef.current.get(localMessageId)
+    if (!pending || pending.inFlight) return
+
+    pending.inFlight = true
+    pending.message = { ...pending.message, send_status: 'sending' }
+    setMessages((current) =>
+      current.map((message) =>
+        message.message_id === localMessageId ? pending.message : message,
+      ),
+    )
+    setSending(true)
+    setError('')
+
+    try {
+      const data = await apiRequest<{ message: ChatMessage }>(
+        `/api/v1/messaging/conversations/${pending.conversationId}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            body: pending.body,
+            source_language: pending.sourceLanguage,
+            ...(pending.replyToMessageId
+              ? { reply_to_message_id: pending.replyToMessageId }
+              : {}),
+          }),
+        },
+      )
+
+      pendingTextMessagesRef.current.delete(localMessageId)
+      setMessages((current) => {
+        const hadLocalMessage = current.some(
+          (message) => message.message_id === localMessageId,
+        )
+        const withoutLocal = current.filter(
+          (message) => message.message_id !== localMessageId,
+        )
+
+        if (!hadLocalMessage) return current
+        if (
+          withoutLocal.some(
+            (message) => message.message_id === data.message.message_id,
+          )
+        ) {
+          return withoutLocal
+        }
+        return [...withoutLocal, data.message]
+      })
+
+      try {
+        await refreshConversations()
+      } catch {
+        // The message is saved; a refresh failure must not mark it unsent.
+      }
+    } catch {
+      const stillPending = pendingTextMessagesRef.current.get(localMessageId)
+      if (stillPending) {
+        stillPending.inFlight = false
+        stillPending.message = {
+          ...stillPending.message,
+          send_status: 'failed',
+        }
+        setMessages((current) =>
+          current.map((message) =>
+            message.message_id === localMessageId
+              ? stillPending.message
+              : message,
+          ),
+        )
+      }
+    } finally {
+      setSending(false)
+    }
+  }
+
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const body = draft.trim()
     if (!body || !selectedConversation || sending) return
-    setSending(true)
-    setError('')
-    try {
-      if (editingMessageId) {
+
+    const conversationId = selectedConversation.conversation_id
+    stopTypingStatus(conversationId)
+
+    if (editingMessageId) {
+      setSending(true)
+      setError('')
+      try {
         const data = await apiRequest<{ message: ChatMessage }>(
-          `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages/${editingMessageId}`,
+          `/api/v1/messaging/conversations/${conversationId}/messages/${editingMessageId}`,
           {
             method: 'PATCH',
             body: JSON.stringify({ body }),
@@ -970,33 +1402,52 @@ function MessagingWorkspace({
           ),
         )
         setEditingMessageId(null)
-      } else {
-        const data = await apiRequest<{ message: ChatMessage }>(
-          `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              body,
-              source_language: currentUser.preferred_lang,
-              ...(replyingTo ? { reply_to_message_id: replyingTo.message_id } : {}),
-            }),
-          },
-        )
-        setMessages((current) => {
-          if (current.some((item) => item.message_id === data.message.message_id)) {
-            return current
-          }
-          return [...current, data.message]
-        })
-        setReplyingTo(null)
-        await refreshConversations()
+        setDraft('')
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to update your message.')
+      } finally {
+        setSending(false)
       }
-      setDraft('')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send your message.')
-    } finally {
-      setSending(false)
+      return
     }
+
+    const localMessageId = `local-text-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const replyToMessageId = replyingTo?.message_id ?? null
+    const optimisticMessage: ChatMessage = {
+      message_id: localMessageId,
+      conversation_id: conversationId,
+      sender_id: '__nowv_local_pending__',
+      body,
+      created_at: new Date().toISOString(),
+      message_type: 'text',
+      source_language: currentUser.preferred_lang,
+      send_status: 'sending',
+      ...(replyingTo
+        ? {
+            reply_preview: {
+              available: true,
+              message_id: replyingTo.message_id,
+              sender_id: replyingTo.sender_id,
+              body: replyingTo.body,
+              message_type: replyingTo.message_type,
+            },
+          }
+        : {}),
+    }
+
+    pendingTextMessagesRef.current.set(localMessageId, {
+      body,
+      conversationId,
+      sourceLanguage: currentUser.preferred_lang,
+      replyToMessageId,
+      message: optimisticMessage,
+      inFlight: false,
+    })
+
+    setMessages((current) => [...current, optimisticMessage])
+    setDraft('')
+    setReplyingTo(null)
+    void sendPendingTextMessage(localMessageId)
   }
 
   function selectAttachment(event: ChangeEvent<HTMLInputElement>) {
@@ -1415,10 +1866,233 @@ function MessagingWorkspace({
     }
   }
 
+  async function startCall(callType: 'voice' | 'video') {
+    if (!selectedConversation || callActionBusy || outgoingCall || activeCall) return
+
+    setCallActionBusy(true)
+    setCallNotice('')
+
+    try {
+      const data = await apiRequest<{ call: CallRecord }>('/api/v1/calls', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversation_id: selectedConversation.conversation_id,
+          call_type: callType,
+        }),
+      })
+      setOutgoingCall(data.call)
+      setCallNotice(
+        `${callType === 'voice' ? 'Voice' : 'Video'} call invitation sent.`
+      )
+    } catch (err) {
+      setCallNotice(
+        err instanceof Error ? err.message : 'Unable to start the call.'
+      )
+    } finally {
+      setCallActionBusy(false)
+    }
+  }
+
+  async function respondToCall(call: CallRecord, action: 'accept' | 'reject') {
+    if (callActionBusy || (action === 'accept' && (activeCall || outgoingCall))) return
+
+    setCallActionBusy(true)
+    setCallNotice('')
+
+    try {
+      const data = await apiRequest<{ call: CallRecord }>(
+        `/api/v1/calls/${call.call_id}/${action}`,
+        { method: 'POST' }
+      )
+
+      setIncomingCalls((current) =>
+        current.filter((item) => item.call_id !== call.call_id)
+      )
+
+      if (action === 'accept' && data.call.status === 'accepted') {
+        setActiveCall(data.call)
+        setCallNotice('Call accepted. Connecting audio/video…')
+      } else if (action === 'accept') {
+        setCallNotice(`Call invitation ${data.call.status}.`)
+      } else if (data.call.status === 'rejected') {
+        setCallNotice('Call declined.')
+      } else {
+        setCallNotice(`Call invitation ${data.call.status}.`)
+      }
+
+      if (data.call.status === 'accepted') {
+        setOutgoingCall(null)
+      }
+    } catch (err) {
+      setCallNotice(
+        err instanceof Error ? err.message : 'Unable to update the call.'
+      )
+
+      // Recover the actual server state if the response was lost or rejected.
+      try {
+        const [latestCalls, latestCall] = await Promise.all([
+          apiRequest<{ calls: CallRecord[] }>('/api/v1/calls/incoming'),
+          apiRequest<{ call: CallRecord }>(`/api/v1/calls/${call.call_id}`),
+        ])
+
+        setIncomingCalls(latestCalls.calls)
+
+        if (action === 'accept' && latestCall.call.status === 'accepted') {
+          setActiveCall(latestCall.call)
+          setCallNotice('Call accepted. Connecting audio/video…')
+        } else if (latestCall.call.status !== 'ringing') {
+          setCallNotice(`Call invitation ${latestCall.call.status}.`)
+        }
+      } catch {
+        // Keep the last known invitation list if the refresh also fails.
+      }
+    } finally {
+      setCallActionBusy(false)
+    }
+  }
+
+  async function cancelOutgoingCall() {
+    if (!outgoingCall || callActionBusy) return
+
+    setCallActionBusy(true)
+    try {
+      await apiRequest<{ call: CallRecord }>(
+        `/api/v1/calls/${outgoingCall.call_id}/cancel`,
+        { method: 'POST' }
+      )
+      setOutgoingCall(null)
+      setCallNotice('Call invitation cancelled.')
+    } catch (err) {
+      setCallNotice(
+        err instanceof Error ? err.message : 'Unable to cancel the call.'
+      )
+    } finally {
+      setCallActionBusy(false)
+    }
+  }
+
+  async function endActiveCall() {
+    if (!activeCall || callActionBusy) return
+
+    setCallActionBusy(true)
+    try {
+      const data = await apiRequest<{ call: CallRecord }>(
+        `/api/v1/calls/${activeCall.call_id}/end`,
+        { method: 'POST' }
+      )
+      setActiveCall(null)
+      setCallNotice(`Call ${data.call.status}.`)
+    } catch (err) {
+      setCallNotice(
+        err instanceof Error ? err.message : 'Unable to end the call.'
+      )
+    } finally {
+      setCallActionBusy(false)
+    }
+  }
+
   const showingSearch = (view === 'chats' || view === 'people') && searchQuery.trim().replace(/^@/, '').length >= 2
 
   return (
     <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] text-[#171717]">
+      {(incomingCalls.length > 0 || outgoingCall || activeCall || callNotice) && (
+        <div className={`fixed right-4 top-4 z-50 flex ${activeCall ? "w-[min(94vw,760px)]" : "w-[min(92vw,400px)]"} flex-col gap-3`}>
+          {incomingCalls.map((call) => (
+            <div
+              key={call.call_id}
+              className="overflow-hidden rounded-3xl border border-green-100 bg-white/95 p-5 shadow-[0_20px_60px_rgba(23,23,23,0.18)] backdrop-blur-xl"
+            >
+              <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#15803D]">
+                Incoming {call.call_type} call
+              </p>
+              <p className="mt-2 text-lg font-bold tracking-tight text-[#171717]">
+                {call.caller_display_name || call.caller_username || 'NowV user'}
+              </p>
+              {call.caller_username && (
+                <p className="text-xs font-medium text-gray-500">
+                  @{call.caller_username}
+                </p>
+              )}
+              <div className="mt-5 flex gap-3">
+                <button
+                  type="button"
+                  disabled={callActionBusy || Boolean(activeCall) || Boolean(outgoingCall)}
+                  onClick={() => void respondToCall(call, 'accept')}
+                  className="flex-1 rounded-full bg-[#15803D] px-4 py-3 text-sm font-bold text-white shadow-md shadow-green-200 transition hover:bg-[#166534] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Accept
+                </button>
+                <button
+                  type="button"
+                  disabled={callActionBusy}
+                  onClick={() => void respondToCall(call, 'reject')}
+                  className="flex-1 rounded-full border border-gray-200 bg-white px-4 py-3 text-sm font-bold text-gray-700 transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gray-300 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Decline
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {outgoingCall && (
+            <div className="overflow-hidden rounded-3xl border border-green-100 bg-white/95 p-5 shadow-[0_20px_60px_rgba(23,23,23,0.18)] backdrop-blur-xl">
+              <p className="text-base font-bold tracking-tight text-[#171717]">
+                {outgoingCall.call_type === 'voice' ? 'Voice' : 'Video'} call invitation
+              </p>
+              <p className="mt-2 text-sm text-gray-500">
+                Waiting for the other person to respond…
+              </p>
+              <button
+                type="button"
+                disabled={callActionBusy}
+                onClick={() => void cancelOutgoingCall()}
+                className="mt-4 w-full rounded-full border border-red-100 bg-red-50 px-4 py-3 text-sm font-bold text-red-600 transition hover:bg-red-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-300 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Cancel call
+              </button>
+            </div>
+          )}
+
+          {activeCall && (
+            <div className="overflow-hidden rounded-3xl border border-green-100 bg-white/95 p-5 shadow-[0_20px_60px_rgba(23,23,23,0.18)] backdrop-blur-xl">
+              <p className="text-base font-bold tracking-tight text-[#171717]">
+                {activeCall.call_type === 'voice' ? 'Voice' : 'Video'} call accepted
+              </p>
+              <LiveCallRoom
+                key={activeCall.call_id}
+                callId={activeCall.call_id}
+                callType={activeCall.call_type}
+                fetchAccess={fetchLiveKitAccess}
+              />
+              <button
+                type="button"
+                disabled={callActionBusy}
+                onClick={() => void endActiveCall()}
+                className="mt-4 w-full rounded-full bg-red-600 px-4 py-3 text-sm font-bold text-white shadow-md shadow-red-200 transition hover:bg-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                End call
+              </button>
+            </div>
+          )}
+
+          {callNotice && (
+            <div
+              role="status"
+              className="rounded-2xl border border-gray-200 bg-white/95 px-4 py-3 text-sm font-medium text-gray-700 shadow-xl backdrop-blur-xl"
+            >
+              {callNotice}
+              <button
+                type="button"
+                onClick={() => setCallNotice('')}
+                aria-label="Dismiss call message"
+                className="ml-3 font-semibold text-gray-400 hover:text-gray-700"
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {/* Main navigation */}
       <aside className="hidden w-[76px] shrink-0 flex-col items-center bg-[#171717] py-6 sm:flex">
         <NowVSymbol />
@@ -1430,7 +2104,7 @@ function MessagingWorkspace({
             title="Chats"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'chats'
-                ? 'bg-[#F47721] text-white'
+                ? 'bg-[#15803D] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -1443,7 +2117,7 @@ function MessagingWorkspace({
             title="Find people"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'people'
-                ? 'bg-[#F47721] text-white'
+                ? 'bg-[#15803D] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -1460,7 +2134,7 @@ function MessagingWorkspace({
             title="Marketplace"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'marketplace'
-                ? 'bg-[#F47721] text-white'
+                ? 'bg-[#15803D] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -1477,7 +2151,7 @@ function MessagingWorkspace({
             title="My Shop"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'shop'
-                ? 'bg-[#F47721] text-white'
+                ? 'bg-[#15803D] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -1490,7 +2164,7 @@ function MessagingWorkspace({
             title="Profile"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
               view === 'profile'
-                ? 'bg-[#F47721] text-white'
+                ? 'bg-[#15803D] text-white'
                 : 'text-white/55 hover:bg-white/10 hover:text-white'
             }`}
           >
@@ -1551,8 +2225,8 @@ function MessagingWorkspace({
                 }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
                   view === 'marketplace'
-                    ? 'bg-[#F47721] text-white'
-                    : 'bg-orange-50 text-[#E76B19] hover:bg-orange-100'
+                    ? 'bg-[#15803D] text-white'
+                    : 'bg-green-50 text-[#15803D] hover:bg-green-100'
                 }`}
               >
                 Marketplace
@@ -1566,8 +2240,8 @@ function MessagingWorkspace({
                 }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
                   view === 'shop'
-                    ? 'bg-[#F47721] text-white'
-                    : 'bg-orange-50 text-[#E76B19] hover:bg-orange-100'
+                    ? 'bg-[#15803D] text-white'
+                    : 'bg-green-50 text-[#15803D] hover:bg-green-100'
                 }`}
               >
                 My Shop
@@ -1578,14 +2252,14 @@ function MessagingWorkspace({
                   setView('people')
                   setSearchQuery('')
                 }}
-                className="rounded-lg bg-orange-50 px-3 py-2 text-xs font-semibold text-[#E76B19] transition hover:bg-orange-100"
+                className="rounded-lg bg-green-50 px-3 py-2 text-xs font-semibold text-[#15803D] transition hover:bg-green-100"
               >
                 + New chat
               </button>
             </div>
           </div>
 
-          <label className="mt-4 flex items-center gap-2 rounded-xl bg-[#f5f5f4] px-3 py-3 focus-within:ring-2 focus-within:ring-[#F47721]/20">
+          <label className="mt-4 flex items-center gap-2 rounded-xl bg-[#f5f5f4] px-3 py-3 focus-within:ring-2 focus-within:ring-[#15803D]/20">
             <span className="text-gray-400">⌕</span>
             <input
               type="search"
@@ -1650,7 +2324,7 @@ function MessagingWorkspace({
                   type="button"
                   disabled={creatingConversation}
                   onClick={() => void startConversation(user)}
-                  className="flex w-full items-center gap-3 rounded-xl p-3 text-left transition hover:bg-orange-50 disabled:opacity-50"
+                  className="flex w-full items-center gap-3 rounded-xl p-3 text-left transition hover:bg-green-50 disabled:opacity-50"
                 >
                   <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#171717] text-sm font-bold text-white">
                     {initials(user.display_name)}
@@ -1663,7 +2337,7 @@ function MessagingWorkspace({
                       {user.username ? `@${user.username}` : user.nowv_id}
                     </p>
                   </div>
-                  <span className="text-lg text-[#F47721]">＋</span>
+                  <span className="text-lg text-[#15803D]">＋</span>
                 </button>
               ))}
               {creatingConversation && (
@@ -1707,7 +2381,7 @@ function MessagingWorkspace({
                     onChange={(event) =>
                       setProfileDisplayName(event.target.value)
                     }
-                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#E76B19]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#15803D]"
                   />
                 </div>
 
@@ -1737,7 +2411,7 @@ function MessagingWorkspace({
                     onChange={(event) =>
                       setProfilePreferredLang(event.target.value)
                     }
-                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#E76B19]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none focus:border-[#15803D]"
                   >
                     {!SUPPORTED_LANGUAGES.includes(
                       profilePreferredLang as (typeof SUPPORTED_LANGUAGES)[number]
@@ -1769,7 +2443,7 @@ function MessagingWorkspace({
                 <button
                   type="submit"
                   disabled={profileSaving}
-                  className="w-full rounded-xl bg-[#171717] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#333] disabled:cursor-not-allowed disabled:opacity-50"
+                  className="w-full rounded-xl bg-[#15803D] px-4 py-3 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {profileSaving ? 'Saving...' : 'Save profile'}
                 </button>
@@ -1858,12 +2532,13 @@ function MessagingWorkspace({
                     type="button"
                     onClick={() => {
                       setMessages([])
+                      setConversationCalls([])
                       setSelectedConversation(conversation)
                       setView('chats')
                     }}
                     className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${
                       selected
-                        ? 'bg-orange-50'
+                        ? 'bg-green-50'
                         : 'hover:bg-gray-50'
                     }`}
                   >
@@ -1886,13 +2561,13 @@ function MessagingWorkspace({
                           : 'NowV member'}
                       </p>
                       {(conversation.unread_count ?? 0) > 0 && (
-                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#F47721] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#15803D] px-1.5 py-0.5 text-[10px] font-bold text-white">
                           {conversation.unread_count}
                         </span>
                       )}
                     </div>
                     {selected && (
-                      <span className="h-2 w-2 rounded-full bg-[#F47721]" />
+                      <span className="h-2 w-2 rounded-full bg-[#15803D]" />
                     )}
                   </button>
                 )
@@ -1920,7 +2595,7 @@ function MessagingWorkspace({
               type="button"
               onClick={onLogout}
               disabled={isSubmitting}
-              className="text-xs font-semibold text-gray-400 hover:text-[#E76B19] disabled:opacity-50 sm:hidden"
+              className="text-xs font-semibold text-gray-400 hover:text-[#15803D] disabled:opacity-50 sm:hidden"
             >
               Sign out
             </button>
@@ -1939,7 +2614,7 @@ function MessagingWorkspace({
         {workspaceMessage && (
           <div
             role="alert"
-            className="border-b border-orange-200 bg-orange-50 px-5 py-3 text-sm text-orange-800"
+            className="border-b border-green-200 bg-green-50 px-5 py-3 text-sm text-green-800"
           >
             {workspaceMessage}
           </div>
@@ -2016,9 +2691,67 @@ function MessagingWorkspace({
                     ? `@${selectedConversation.other_user.username}`
                     : selectedConversation.other_user.nowv_id}
                   {' · '}
-                  {selectedConversation.other_user.is_online ? 'Online' : 'Offline'}
+                  {peerTyping?.conversationId === selectedConversationId &&
+                  peerTyping.isTyping ? (
+                    <span
+                      role="status"
+                      className="inline-flex items-center gap-1 font-semibold text-[#15803D]"
+                    >
+                      Typing
+                      <span className="inline-flex items-center gap-0.5">
+                        <span className="animate-bounce">.</span>
+                        <span className="animate-bounce [animation-delay:120ms]">.</span>
+                        <span className="animate-bounce [animation-delay:240ms]">.</span>
+                      </span>
+                    </span>
+                  ) : (
+                    selectedConversation.other_user.is_online ? 'Online' : 'Offline'
+                  )}
                 </p>
               </div>
+              <button
+                type="button"
+                disabled={callActionBusy || Boolean(outgoingCall) || Boolean(activeCall)}
+                onClick={() => void startCall('voice')}
+                title="Start voice call"
+                aria-label="Start voice call"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-green-100 bg-green-50 text-[#15803D] shadow-sm transition hover:border-[#15803D] hover:bg-[#15803D] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-100 disabled:bg-gray-50 disabled:text-gray-300 disabled:shadow-none"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-5 w-5"
+                >
+                  <path d="M7.2 3.8h2.5l1.2 4.1-1.8 1.8a14.2 14.2 0 0 0 5.2 5.2l1.8-1.8 4.1 1.2v2.5c0 .9-.7 1.6-1.6 1.6A15.8 15.8 0 0 1 5.6 5.4c0-.9.7-1.6 1.6-1.6Z" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                disabled={callActionBusy || Boolean(outgoingCall) || Boolean(activeCall)}
+                onClick={() => void startCall('video')}
+                title="Start video call"
+                aria-label="Start video call"
+                className="flex h-10 w-10 items-center justify-center rounded-full border border-green-100 bg-green-50 text-[#15803D] shadow-sm transition hover:border-[#15803D] hover:bg-[#15803D] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-100 disabled:bg-gray-50 disabled:text-gray-300 disabled:shadow-none"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="h-5 w-5"
+                >
+                  <rect x="3" y="6" width="13" height="12" rx="2" />
+                  <path d="m16 10 5-3v10l-5-3" />
+                </svg>
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -2030,6 +2763,20 @@ function MessagingWorkspace({
                       const serverMessageIds = new Set(
                         data.messages.map((message) => message.message_id),
                       )
+                      const pendingVoiceMessages = Array.from(
+                        pendingVoiceUploadsRef.current.values(),
+                      )
+                        .filter(
+                          (pending) =>
+                            pending.conversationId === selectedConversation.conversation_id,
+                        )
+                        .map((pending) => pending.message)
+                        .filter((message) => !serverMessageIds.has(message.message_id))
+                      const pendingTextMessages = pendingTextMessagesFor(
+                        selectedConversation.conversation_id,
+                        selectedConversation.other_user.nowv_id,
+                        data.messages,
+                      )
                       const pendingProductMessages = Array.from(
                         pendingProductShareMessagesRef.current.values(),
                       ).filter(
@@ -2037,7 +2784,12 @@ function MessagingWorkspace({
                           message.conversation_id === selectedConversation.conversation_id &&
                           !serverMessageIds.has(message.message_id),
                       )
-                      setMessages([...data.messages, ...pendingProductMessages])
+                      setMessages([
+                        ...data.messages,
+                        ...pendingVoiceMessages,
+                        ...pendingTextMessages,
+                        ...pendingProductMessages,
+                      ])
                     })
                     .catch((err: unknown) =>
                       setError(
@@ -2078,9 +2830,9 @@ function MessagingWorkspace({
                 </p>
               )}
 
-              {!messagesLoading && messages.length === 0 && (
+              {!messagesLoading && messages.length === 0 && conversationCalls.length === 0 && (
                 <div className="flex flex-1 flex-col items-center justify-center py-10 text-center">
-                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-2xl text-[#F47721] shadow-sm">
+                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-white text-2xl text-[#15803D] shadow-sm">
                     ✦
                   </div>
                   <h3 className="mt-5 text-lg font-bold text-gray-800">
@@ -2094,7 +2846,91 @@ function MessagingWorkspace({
               )}
 
               <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
-                {messages.map((message) => {
+                {buildTimelineItems(
+                  messages,
+                  conversationCalls,
+                  selectedConversationId ?? '',
+                ).map((item) => {
+                  if (item.kind === 'call') {
+                    const call = item.call
+                    const isMine =
+                      call.caller_id !== selectedConversation.other_user.nowv_id
+                    const isMissed = call.status === 'missed'
+                    const callTitle =
+                      call.call_type === 'video' ? 'Video call' : 'Voice call'
+                    const callDetail =
+                      isMissed
+                        ? 'No answer'
+                        : call.status === 'rejected'
+                          ? 'Declined'
+                          : call.status === 'cancelled'
+                            ? 'Cancelled'
+                            : 'Ended'
+
+                    return (
+                      <div
+                        key={`call-${call.call_id}`}
+                        className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
+                      >
+                        <div
+                          className={`flex max-w-[85%] items-center gap-3 rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
+                            isMine
+                              ? 'rounded-br-md bg-[#075E46] text-white'
+                              : 'rounded-bl-md border border-gray-100 bg-white text-gray-800'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+                              isMine
+                                ? 'bg-black/20 text-white'
+                                : 'bg-green-50 text-[#15803D]'
+                            }`}
+                          >
+                            <svg
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.8"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              className="h-5 w-5"
+                            >
+                              {call.call_type === 'video' ? (
+                                <>
+                                  <rect x="3" y="6" width="13" height="12" rx="2" />
+                                  <path d="m16 10 5-3v10l-5-3" />
+                                </>
+                              ) : (
+                                <path d="M7.2 3.8h2.5l1.2 4.1-1.8 1.8a14.2 14.2 0 0 0 5.2 5.2l1.8-1.8 4.1 1.2v2.5c0 .9-.7 1.6-1.6 1.6A15.8 15.8 0 0 1 5.6 5.4c0-.9.7-1.6 1.6-1.6Z" />
+                              )}
+                            </svg>
+                          </span>
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold">{callTitle}</p>
+                            <p
+                              className={`text-sm ${
+                                isMine ? 'text-white/70' : isMissed ? 'text-red-600' : 'text-gray-500'
+                              }`}
+                            >
+                              {callDetail}
+                            </p>
+                            {call.created_at && (
+                              <p
+                                className={`mt-1 text-right text-[10px] ${
+                                  isMine ? 'text-white/55' : 'text-gray-400'
+                                }`}
+                              >
+                                {formatTime(call.created_at)}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  }
+
+                  const message = item.message
                   const isMine =
                     message.sender_id !==
                     selectedConversation.other_user.nowv_id
@@ -2414,7 +3250,7 @@ function MessagingWorkspace({
                           <div className={`mb-2 rounded-lg border-l-2 px-2 py-1 text-xs ${
                             isMine
                               ? 'border-white/40 bg-white/10 text-white/75'
-                              : 'border-[#F47721] bg-gray-50 text-gray-600'
+                              : 'border-[#15803D] bg-gray-50 text-gray-600'
                           }`}>
                             <p className="font-semibold">Reply</p>
                             <p className="truncate">
@@ -2456,6 +3292,32 @@ function MessagingWorkspace({
                             <button type="button" onClick={() => setContextMenuMessageId(null)} className="rounded-lg px-3 py-2 text-left text-gray-400 hover:bg-gray-100">Close</button>
                           </div>
                         )}
+                        {message.send_status && (
+                          <div className="mt-2 flex items-center justify-end gap-2 text-[11px]">
+                            {message.send_status === 'sending' ? (
+                              <span
+                                role="status"
+                                className={isMine ? 'text-white/65' : 'text-gray-500'}
+                              >
+                                Sending…
+                              </span>
+                            ) : (
+                              <>
+                                <span className="text-red-400">Not sent</span>
+                                <button
+                                  type="button"
+                                  onClick={() => void sendPendingTextMessage(message.message_id)}
+                                  disabled={sending}
+                                  className={`font-semibold underline underline-offset-2 disabled:opacity-40 ${
+                                    isMine ? 'text-white' : 'text-[#D85F12]'
+                                  }`}
+                                >
+                                  Retry
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
                         <p
                           className={`mt-1.5 text-right text-[10px] ${
                             isMine ? 'text-white/45' : 'text-gray-400'
@@ -2469,6 +3331,7 @@ function MessagingWorkspace({
                     </div>
                   )
                 })}
+
                 <div ref={messagesEndRef} />
               </div>
             </div>
@@ -2503,7 +3366,7 @@ function MessagingWorkspace({
                           key={conversation.conversation_id}
                           type="button"
                           onClick={() => void forwardMessageTo(forwardingMessage, conversation)}
-                          className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#F47721]"
+                          className="rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:border-[#15803D]"
                         >
                           {conversation.other_user.display_name}
                         </button>
@@ -2535,14 +3398,14 @@ function MessagingWorkspace({
                     maxLength={2000}
                     placeholder="Add a caption (optional)"
                     aria-label="Attachment caption"
-                    className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#F47721]"
+                    className="min-w-[140px] flex-1 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#15803D]"
                   />
 
                   <button
                     type="button"
                     onClick={() => void sendAttachment()}
                     disabled={attachmentSending || sending || isRecording || voiceSending}
-                    className="rounded-lg bg-[#F47721] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                    className="rounded-lg bg-[#15803D] px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
                   >
                     {attachmentSending
                       ? 'Uploading...'
@@ -2584,7 +3447,16 @@ function MessagingWorkspace({
                 </button>
                 <textarea
                   value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
+                  onChange={(event) => {
+                    const nextDraft = event.target.value
+                    setDraft(nextDraft)
+
+                    if (selectedConversationId && nextDraft.trim()) {
+                      indicateTyping(selectedConversationId)
+                    } else {
+                      stopTypingStatus(selectedConversationId ?? undefined)
+                    }
+                  }}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.shiftKey) {
                       event.preventDefault()
@@ -2595,28 +3467,85 @@ function MessagingWorkspace({
                   maxLength={4000}
                   placeholder="Write a message..."
                   aria-label="Write a message"
-                  className="max-h-32 min-h-[48px] min-w-0 flex-1 resize-y rounded-xl border border-gray-200 bg-[#f7f7f5] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-gray-400 focus:border-[#F47721] focus:ring-4 focus:ring-[#F47721]/10"
+                  className="max-h-32 min-h-[48px] min-w-0 flex-1 resize-y rounded-xl border border-gray-200 bg-[#f7f7f5] px-4 py-3 text-sm leading-6 outline-none transition placeholder:text-gray-400 focus:border-[#15803D] focus:ring-4 focus:ring-[#15803D]/10"
                 />
                 <button
                   type="button"
                   onClick={() => {
-                    if (isRecording) stopVoiceRecording()
-                    else void startVoiceRecording()
+                    if (isRecording) {
+                      stopVoiceRecording()
+                    } else {
+                      if (selectedConversationId) {
+                        stopTypingStatus(selectedConversationId)
+                      }
+                      void startVoiceRecording()
+                    }
                   }}
                   disabled={voiceSending || sending || attachmentSending}
-                  aria-label={isRecording ? 'Stop and send voice recording' : 'Record voice message'}
-                  className={`h-12 shrink-0 rounded-xl border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                  aria-pressed={isRecording}
+                  aria-label={
                     isRecording
-                      ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                      : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                      ? 'Stop and send voice recording'
+                      : voiceSending
+                        ? 'Uploading voice message'
+                        : 'Record voice message'
+                  }
+                  title={
+                    isRecording
+                      ? 'Stop and send recording'
+                      : voiceSending
+                        ? 'Uploading voice message'
+                        : 'Record voice message'
+                  }
+                  className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full border shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#15803D] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 ${
+                    isRecording
+                      ? 'animate-pulse border-red-200 bg-red-50 text-red-600 hover:bg-red-100'
+                      : voiceSending
+                        ? 'border-gray-200 bg-gray-100 text-gray-400'
+                        : 'border-green-100 bg-green-50 text-[#15803D] hover:border-[#15803D] hover:bg-[#15803D] hover:text-white'
                   }`}
                 >
-                  {isRecording ? 'Stop' : voiceSending ? 'Uploading...' : 'Voice'}
+                  {isRecording ? (
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      fill="currentColor"
+                      className="h-5 w-5"
+                    >
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                    </svg>
+                  ) : voiceSending ? (
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      className="h-5 w-5 animate-spin"
+                    >
+                      <circle cx="12" cy="12" r="9" opacity="0.25" />
+                      <path d="M21 12a9 9 0 0 0-9-9" />
+                    </svg>
+                  ) : (
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      className="h-5 w-5"
+                    >
+                      <rect x="9" y="2" width="6" height="13" rx="3" />
+                      <path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" />
+                    </svg>
+                  )}
                 </button>
                 <button
                   type="submit"
                   disabled={!draft.trim() || sending || isRecording || voiceSending || attachmentSending}
-                  className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-[#F47721] px-5 text-sm font-semibold text-white transition hover:bg-[#e76b19] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex h-12 shrink-0 items-center gap-2 rounded-xl bg-[#15803D] px-5 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {sending ? 'Sending...' : 'Send'}
                   <span aria-hidden="true">➤</span>
@@ -2627,7 +3556,7 @@ function MessagingWorkspace({
                   ? 'Recording… Select Stop to send your voice message. Maximum 3 minutes.'
                   : voiceSending
                     ? 'Uploading your private voice message…'
-                    : 'Enter to send · Shift + Enter for a new line · Voice to record an audio note'}
+                    : 'Enter to send · Shift + Enter for a new line · Microphone to record an audio note'}
               </p>
             </div>
           </>
@@ -2635,7 +3564,7 @@ function MessagingWorkspace({
           <div className="flex flex-1 items-center justify-center p-8 text-center">
             <div className="max-w-md">
               <NowVSymbol />
-              <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[#E76B19]">
+              <p className="mt-6 text-xs font-bold uppercase tracking-[0.2em] text-[#15803D]">
                 Communication without boundaries
               </p>
               <h2 className="mt-3 text-3xl font-bold tracking-tight text-gray-900">
@@ -2648,7 +3577,7 @@ function MessagingWorkspace({
               <button
                 type="button"
                 onClick={() => setView('people')}
-                className="mt-7 rounded-xl bg-[#171717] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#303030]"
+                className="mt-7 rounded-xl bg-[#15803D] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#166534]"
               >
                 Find people
               </button>

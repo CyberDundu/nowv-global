@@ -5,10 +5,22 @@ import re
 import tempfile
 
 from pathlib import Path
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 
 MAX_VOICE_BYTES = 10 * 1024 * 1024
+SUPABASE_VOICE_BUCKET = "nowv-voice-notes"
+
+
+class VoiceStorage(Protocol):
+    def save(
+        self, *, conversation_id: str, mime_type: str, content: bytes
+    ) -> str: ...
+
+    def read(self, storage_path: str) -> bytes: ...
+
+    def delete(self, storage_path: str) -> None: ...
 
 VOICE_MIME_EXTENSIONS = {
     "audio/webm": ".webm",
@@ -141,4 +153,93 @@ class PrivateVoiceStorage:
             if parent.exists() and not any(parent.iterdir()):
                 parent.rmdir()
         except OSError as exc:
+            raise VoiceStorageError("Voice cleanup failed.") from exc
+
+
+
+class SupabaseVoiceStorage:
+    """Private voice storage backed by Supabase Storage."""
+
+    def __init__(self, storage_client: Any) -> None:
+        self.storage_client = storage_client
+
+    @staticmethod
+    def _safe_path(storage_path: str) -> str:
+        return PrivateVoiceStorage._safe_path(storage_path).as_posix()
+
+    def save(
+        self,
+        *,
+        conversation_id: str,
+        mime_type: str,
+        content: bytes,
+    ) -> str:
+        try:
+            conversation = str(UUID(conversation_id))
+        except (TypeError, ValueError):
+            raise VoiceStorageError("Invalid conversation.") from None
+
+        extension = VOICE_MIME_EXTENSIONS.get(mime_type)
+        if extension is None:
+            raise VoiceStorageError("Unsupported audio format.")
+
+        if (
+            not isinstance(content, bytes)
+            or not 1 <= len(content) <= MAX_VOICE_BYTES
+        ):
+            raise VoiceStorageError("Voice recording size is invalid.")
+
+        relative = f"{conversation}/{uuid4()}{extension}"
+        path = self._safe_path(relative)
+
+        try:
+            bucket = self.storage_client.storage.from_(
+                SUPABASE_VOICE_BUCKET
+            )
+            bucket.upload(
+                path,
+                content,
+                {
+                    "content-type": mime_type,
+                    "cache-control": "0",
+                    "upsert": "false",
+                },
+            )
+        except Exception as exc:
+            raise VoiceStorageError(
+                "Private voice storage is unavailable."
+            ) from exc
+
+        return path
+
+    def read(self, storage_path: str) -> bytes:
+        path = self._safe_path(storage_path)
+
+        try:
+            bucket = self.storage_client.storage.from_(
+                SUPABASE_VOICE_BUCKET
+            )
+            content = bucket.download(path)
+        except Exception as exc:
+            raise VoiceStorageError(
+                "Voice recording is unavailable."
+            ) from exc
+
+        if (
+            not isinstance(content, bytes)
+            or not 1 <= len(content) <= MAX_VOICE_BYTES
+        ):
+            raise VoiceStorageError("Stored voice recording is invalid.")
+
+        return content
+
+    def delete(self, storage_path: str) -> None:
+        path = self._safe_path(storage_path)
+
+        try:
+            bucket = self.storage_client.storage.from_(
+                SUPABASE_VOICE_BUCKET
+            )
+            bucket.remove([path])
+        except Exception as exc:
             raise VoiceStorageError("Voice cleanup failed.") from exc

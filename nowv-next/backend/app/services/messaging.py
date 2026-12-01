@@ -20,6 +20,7 @@ from app.services.attachment_storage import (
 from app.services.gemini_service import LANGUAGES, MAX_VIDEO_TRANSLATION_BYTES
 
 from app.services.voice_storage import (
+    VoiceStorage,
     PrivateVoiceStorage,
     VoiceStorageError,
     VOICE_MIME_EXTENSIONS,
@@ -160,6 +161,12 @@ class MessagingRepository(Protocol):
         self, *, conversation_id: str, user_id: str
     ) -> bool: ...
     def record_presence(self, *, user_id: str) -> None: ...
+    def set_typing_status(
+        self, *, conversation_id: str, user_id: str, is_typing: bool
+    ) -> None: ...
+    def is_peer_typing(
+        self, *, conversation_id: str, user_id: str
+    ) -> bool: ...
 
 
 class MessagingService:
@@ -168,7 +175,7 @@ class MessagingService:
     def __init__(
         self,
         repository: MessagingRepository,
-        voice_storage: PrivateVoiceStorage | None = None,
+        voice_storage: VoiceStorage | None = None,
         translation_service=None,
         attachment_storage: PrivateAttachmentStorage | None = None,
         speech_service=None,
@@ -1595,3 +1602,51 @@ class MessagingService:
 
     def record_presence(self, *, current_user_id: str) -> None:
         self.repository.record_presence(user_id=current_user_id)
+
+    def set_typing_status(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        is_typing: bool,
+    ) -> None:
+        normalized_user_id = self._normalize_user_id(current_user_id)
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        if type(is_typing) is not bool:
+            raise InvalidMessagingInputError("Invalid typing status.")
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=normalized_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        self.repository.set_typing_status(
+            conversation_id=normalized_conversation_id,
+            user_id=normalized_user_id,
+            is_typing=is_typing,
+        )
+
+    def get_peer_typing_status(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+    ) -> bool:
+        normalized_user_id = self._normalize_user_id(current_user_id)
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=normalized_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        return self.repository.is_peer_typing(
+            conversation_id=normalized_conversation_id,
+            user_id=normalized_user_id,
+        )

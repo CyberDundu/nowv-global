@@ -88,6 +88,11 @@ class SendMessageRequest(BaseModel):
     )
 
 
+class TypingStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    is_typing: bool
+
+
 class ShareProductMessageRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -218,3 +223,10 @@ class ProductUpdateRequest(BaseModel):
         if "availability_status" in self.model_fields_set and self.availability_status is None:
             raise ValueError("Availability status cannot be null.")
         return self
+
+
+class CreateCallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    conversation_id: str = Field(min_length=36, max_length=36)
+    call_type: Literal["voice", "video"]

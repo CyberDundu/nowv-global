@@ -114,7 +114,7 @@ function Field({
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
-        className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none transition focus:border-[#E76B19] focus:ring-2 focus:ring-orange-100"
+        className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none transition focus:border-[#15803D] focus:ring-2 focus:ring-green-100"
       />
     </label>
   )
@@ -275,7 +275,7 @@ function ReviewerQueue() {
                     ...current,
                     [application.user_id]: event.target.value,
                   }))}
-                  className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#E76B19]"
+                  className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#15803D]"
                 />
               </label>
 
@@ -289,7 +289,7 @@ function ReviewerQueue() {
                     ...current,
                     [application.user_id]: event.target.value,
                   }))}
-                  className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#E76B19]"
+                  className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#15803D]"
                 />
               </label>
 
@@ -298,7 +298,7 @@ function ReviewerQueue() {
                   type="button"
                   disabled={Boolean(actionId)}
                   onClick={() => void review(application, 'approve')}
-                  className="rounded-xl bg-[#171717] px-4 py-2.5 text-xs font-semibold text-white hover:bg-black disabled:opacity-50"
+                  className="rounded-xl bg-[#15803D] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#166534] disabled:opacity-50"
                 >
                   {actionId === `${application.user_id}:approve` ? 'Approving...' : 'Approve seller'}
                 </button>
@@ -410,7 +410,7 @@ export default function SellerVerification() {
     <div className="min-h-0 flex-1 overflow-y-auto bg-[#f7f7f5] p-5 sm:p-8">
       <div className="mx-auto max-w-3xl">
         <div className="rounded-2xl border border-gray-200 bg-white p-6 sm:p-8">
-          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#E76B19]">NowV Marketplace</p>
+          <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#15803D]">NowV Marketplace</p>
           <h2 className="mt-2 text-2xl font-bold tracking-tight text-gray-900">My Shop</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-gray-500">
             Apply to become a verified seller on NowV. Once approved, you will be able to publish products and connect with buyers.
@@ -462,7 +462,7 @@ export default function SellerVerification() {
                         onClick={() => update('seller_type', type)}
                         className={`rounded-xl border px-4 py-3 text-sm font-semibold capitalize transition ${
                           form.seller_type === type
-                            ? 'border-[#E76B19] bg-orange-50 text-[#C85A12]'
+                            ? 'border-[#15803D] bg-green-50 text-[#166534]'
                             : 'border-gray-200 text-gray-600 hover:bg-gray-50'
                         }`}
                       >
@@ -492,7 +492,7 @@ export default function SellerVerification() {
                     maxLength={500}
                     value={form.business_address}
                     onChange={(event) => update('business_address', event.target.value)}
-                    className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#E76B19]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#15803D]"
                   />
                 </label>
 
@@ -504,14 +504,14 @@ export default function SellerVerification() {
                     value={form.shop_description}
                     onChange={(event) => update('shop_description', event.target.value)}
                     placeholder="Tell buyers about your business and the products you supply."
-                    className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#E76B19]"
+                    className="mt-2 w-full rounded-xl border border-gray-200 p-3 text-sm outline-none focus:border-[#15803D]"
                   />
                 </label>
 
                 <button
                   type="submit"
                   disabled={saving}
-                  className="w-full rounded-xl bg-[#171717] px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-black disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
+                  className="w-full rounded-xl bg-[#15803D] px-5 py-3.5 text-sm font-semibold text-white transition hover:bg-[#166534] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
                 >
                   {saving ? 'Submitting...' : application ? 'Resubmit application' : 'Submit seller application'}
                 </button>
