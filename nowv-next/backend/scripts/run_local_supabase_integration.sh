@@ -27,6 +27,9 @@ set +a
 
 export NOWV_RATE_LIMIT_HMAC_SECRET="local-integration-rate-limit-secret-2026"
 export NOWV_ENVIRONMENT=test
+export NOWV_LIVEKIT_URL="ws://127.0.0.1:7880"
+export NOWV_LIVEKIT_API_KEY="local-integration-key"
+export NOWV_LIVEKIT_API_SECRET="nowv-local-integration-secret-2026-only"
 export NOWV_SUPABASE_URL="$API_URL"
 export NOWV_SUPABASE_SERVICE_KEY="$SERVICE_ROLE_KEY"
 export NOWV_TRUSTED_ORIGINS="$(.venv/bin/python -c 'import json; print(json.dumps(["http" + "://" + "localhost:3000", "http" + "://" + "localhost:5173"]))')"

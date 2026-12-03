@@ -106,7 +106,11 @@ def _login(client, username: str, password: str) -> None:
     assert response.status_code == 200, response.text
 
 
-def test_call_lifecycle_authorization_and_livekit_configuration():
+def test_call_lifecycle_authorization_and_livekit_configuration(monkeypatch):
+    # This test covers calls without LiveKit; isolate it from local .env credentials.
+    monkeypatch.setattr(settings, "livekit_url", None)
+    monkeypatch.setattr(settings, "livekit_api_key", None)
+    monkeypatch.setattr(settings, "livekit_api_secret", None)
     assert settings.environment == "test"
     assert settings.supabase_configured
     assert not settings.livekit_configured, (

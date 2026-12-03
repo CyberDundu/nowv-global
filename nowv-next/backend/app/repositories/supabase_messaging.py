@@ -34,7 +34,8 @@ class SupabaseMessagingRepository:
         "target_language,translated_audio_available,translated_text_audio_available,"
         "attachment_mime_type,attachment_filename,attachment_size_bytes,"
         "attachment_kind,attachment_caption,"
-        "edited_at,deleted_at,reply_to_message_id,forwarded_from_message_id"
+        "edited_at,deleted_at,reply_to_message_id,forwarded_from_message_id,"
+        "marketplace_offer_id"
     )
     PRIVATE_VOICE_FIELDS = (
         "message_id,conversation_id,audio_storage_path,audio_mime_type,"
@@ -1338,6 +1339,13 @@ class SupabaseMessagingRepository:
                 message.get("conversation_id"),
                 description="incoming conversation ID",
             )
+
+            offer_id = message.get("marketplace_offer_id")
+            if offer_id is not None:
+                validated["marketplace_offer_id"] = self._uuid(
+                    offer_id,
+                    description="incoming marketplace offer ID",
+                )
 
             for field in ("sender_id", "sender_display_name", "body"):
                 if not isinstance(message.get(field), str):

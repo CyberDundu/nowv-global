@@ -242,6 +242,50 @@ class SupabaseMarketplaceProductRepository:
             product["seller"] = sellers.get(product["seller_id"])
         return products
 
+    def list_products_by_ids(self, product_ids: list[str]) -> list[dict]:
+        """Return active products for IDs with images and public seller details."""
+        ids = list(dict.fromkeys(
+            self._uuid(value, description="product ID")
+            for value in product_ids
+        ))
+        if not ids:
+            return []
+
+        products = self._rows(
+            self.client.table(self.PRODUCTS_TABLE)
+            .select(self.PRODUCT_FIELDS)
+            .in_("product_id", ids)
+            .eq("status", "active")
+            .execute(),
+            description="marketplace products by ID",
+        )
+        if not products:
+            return []
+
+        found_ids = [row["product_id"] for row in products]
+        seller_ids = list(dict.fromkeys(row["seller_id"] for row in products))
+        images = self._rows(
+            self.client.table(self.IMAGES_TABLE)
+            .select(self.IMAGE_FIELDS)
+            .in_("product_id", found_ids)
+            .order("display_order")
+            .execute(),
+            description="product images",
+        )
+        sellers = self.get_public_sellers(seller_ids)
+
+        images_by_product: dict[str, list[dict]] = {}
+        for image in images:
+            images_by_product.setdefault(image["product_id"], []).append(image)
+
+        for product in products:
+            product["images"] = images_by_product.get(
+                product["product_id"], []
+            )
+            product["seller"] = sellers.get(product["seller_id"])
+
+        return products
+
     def list_seller_products(
         self,
         *,

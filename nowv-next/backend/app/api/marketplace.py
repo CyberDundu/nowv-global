@@ -7,8 +7,13 @@ from fastapi.responses import Response
 
 from app.api.dependencies import (
     get_current_session,
+    get_exchange_rate_service,
     get_marketplace_service,
     get_marketplace_product_service,
+    get_marketplace_favorites_service,
+    get_marketplace_cart_service,
+    get_marketplace_order_confirmation_service,
+    get_marketplace_offers_service,
     require_marketplace_reviewer,
     require_trusted_origin,
 )
@@ -18,6 +23,10 @@ from app.api.schemas import (
     SellerApplicationRequest,
     ProductCreateRequest,
     ProductUpdateRequest,
+    CartItemQuantityRequest,
+    MarketplaceCartConfirmationRequest,
+    MarketplaceOfferCreateRequest,
+    MarketplaceOfferRespondRequest,
 )
 from app.services.marketplace_products import (
     InvalidMarketplaceProductError,
@@ -27,6 +36,29 @@ from app.services.marketplace_products import (
     MarketplaceProductStorageUnavailableError,
 )
 from app.services.product_image_storage import MAX_PRODUCT_IMAGE_BYTES
+from app.services.exchange_rates import ExchangeRateUnavailableError
+from app.services.marketplace_cart import (
+    InvalidMarketplaceCartError,
+    MarketplaceCartProductNotFoundError,
+    MarketplaceCartProductUnavailableError,
+    MarketplaceCartQuantityExceededError,
+    MarketplaceCartNegotiatedTermsConflictError,
+)
+from app.services.marketplace_orders import (
+    InvalidMarketplaceOrderConfirmationError,
+    MarketplaceOrderConfirmationConflictError,
+    MarketplaceOrderConfirmationAccessError,
+)
+from app.services.marketplace_offers import (
+    InvalidMarketplaceOfferError,
+    MarketplaceOfferNotFoundError,
+    MarketplaceOfferAccessError,
+    MarketplaceOfferConflictError,
+)
+from app.services.marketplace_favorites import (
+    InvalidMarketplaceFavoriteError,
+    MarketplaceFavoriteProductNotFoundError,
+)
 
 from app.services.marketplace import (
     InvalidMarketplaceInputError,
@@ -172,6 +204,20 @@ def reject_seller_application(
     return {"application": _reviewer_view(application)}
 
 
+@router.get("/exchange-rate")
+def get_marketplace_exchange_rate(
+    _session=Depends(get_current_session),
+    exchange_rates=Depends(get_exchange_rate_service),
+):
+    try:
+        return {"exchange_rate": exchange_rates.get_rate()}
+    except ExchangeRateUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="CNY/NGN reference exchange rate is temporarily unavailable.",
+        ) from exc
+
+
 # Marketplace product catalog
 
 
@@ -247,6 +293,331 @@ def _product_view(product):
         result["seller"] = seller
 
     return result
+
+
+def _cart_view(cart):
+    if cart is None:
+        return None
+    return {
+        "cart_id": str(cart["cart_id"]),
+        "status": cart["status"],
+        "created_at": cart["created_at"],
+        "updated_at": cart["updated_at"],
+        "items": [
+            {
+                "cart_item_id": str(item["cart_item_id"]),
+                "product_id": str(item["product_id"]),
+                "quantity": item["quantity"],
+                "pricing_mode": item["pricing_mode"],
+                "marketplace_offer_id": item.get("marketplace_offer_id"),
+                "offer": (
+                    {
+                        "offer_id": str(item["offer"]["offer_id"]),
+                        "quantity": item["offer"]["quantity"],
+                        "unit_price": str(item["offer"]["unit_price"]),
+                        "currency": item["offer"]["currency"],
+                        "note": item["offer"].get("note"),
+                        "status": item["offer"]["status"],
+                        "created_at": item["offer"]["created_at"],
+                        "responded_at": item["offer"].get("responded_at"),
+                    }
+                    if item.get("pricing_mode") == "negotiated"
+                    and item.get("offer") is not None
+                    else None
+                ),
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+                "availability_issue": item.get("availability_issue"),
+                "product": (
+                    _product_view(item["product"])
+                    if item.get("product") is not None
+                    else None
+                ),
+            }
+            for item in cart["items"]
+        ],
+    }
+
+
+def _cart_action(operation):
+    try:
+        return operation()
+    except InvalidMarketplaceCartError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketplaceCartProductNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MarketplaceCartProductUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MarketplaceCartQuantityExceededError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MarketplaceCartNegotiatedTermsConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/cart")
+def get_marketplace_cart(
+    session=Depends(get_current_session),
+    cart=Depends(get_marketplace_cart_service),
+):
+    result = _cart_action(
+        lambda: cart.get_cart(buyer_id=session.user_id)
+    )
+    return {"cart": _cart_view(result)}
+
+
+@router.put("/cart/items/{product_id}")
+def set_marketplace_cart_item(
+    product_id: UUID,
+    payload: CartItemQuantityRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    cart=Depends(get_marketplace_cart_service),
+):
+    result = _cart_action(
+        lambda: cart.set_item_quantity(
+            buyer_id=session.user_id,
+            product_id=str(product_id),
+            quantity=payload.quantity,
+        )
+    )
+    return {"cart": _cart_view(result)}
+
+
+@router.put("/cart/lines/{cart_item_id}")
+def set_marketplace_cart_line_quantity(
+    cart_item_id: UUID,
+    payload: CartItemQuantityRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    cart=Depends(get_marketplace_cart_service),
+):
+    result = _cart_action(
+        lambda: cart.set_line_quantity(
+            buyer_id=session.user_id,
+            cart_item_id=str(cart_item_id),
+            quantity=payload.quantity,
+        )
+    )
+    return {"cart": _cart_view(result)}
+
+
+@router.delete("/cart/items/{cart_item_id}")
+def remove_marketplace_cart_item(
+    cart_item_id: UUID,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    cart=Depends(get_marketplace_cart_service),
+):
+    result = _cart_action(
+        lambda: cart.remove_item(
+            buyer_id=session.user_id,
+            cart_item_id=str(cart_item_id),
+        )
+    )
+    return {"cart": _cart_view(result)}
+
+
+@router.delete("/cart")
+def clear_marketplace_cart(
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    cart=Depends(get_marketplace_cart_service),
+):
+    result = _cart_action(
+        lambda: cart.clear_cart(buyer_id=session.user_id)
+    )
+    return {"cart": _cart_view(result)}
+
+
+
+def _order_confirmation_action(operation):
+    try:
+        return operation()
+    except InvalidMarketplaceOrderConfirmationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketplaceOrderConfirmationAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except MarketplaceOrderConfirmationConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/cart/confirm")
+def confirm_marketplace_cart(
+    payload: MarketplaceCartConfirmationRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    orders=Depends(get_marketplace_order_confirmation_service),
+):
+    confirmation = _order_confirmation_action(
+        lambda: orders.confirm_cart(
+            buyer_id=session.user_id,
+            idempotency_key=payload.idempotency_key,
+        )
+    )
+    return {"confirmation": confirmation}
+
+
+def _offer_action(operation):
+    try:
+        return operation()
+    except InvalidMarketplaceOfferError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketplaceOfferAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except MarketplaceOfferConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MarketplaceOfferNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/offers", status_code=201)
+def create_marketplace_offer(
+    payload: MarketplaceOfferCreateRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    offers=Depends(get_marketplace_offers_service),
+):
+    return _offer_action(
+        lambda: offers.create_offer(
+            actor_id=session.user_id,
+            conversation_id=payload.conversation_id,
+            product_id=payload.product_id,
+            quantity=payload.quantity,
+            unit_price=payload.unit_price,
+            currency=payload.currency,
+            note=payload.note,
+        )
+    )
+
+
+@router.get("/negotiations/{negotiation_id}")
+def get_marketplace_negotiation(
+    negotiation_id: UUID,
+    session=Depends(get_current_session),
+    offers=Depends(get_marketplace_offers_service),
+):
+    return _offer_action(
+        lambda: offers.get_negotiation(
+            actor_id=session.user_id,
+            negotiation_id=str(negotiation_id),
+        )
+    )
+
+
+@router.get("/offers/{offer_id}/negotiation")
+def get_marketplace_offer_negotiation(
+    offer_id: UUID,
+    session=Depends(get_current_session),
+    offers=Depends(get_marketplace_offers_service),
+):
+    return _offer_action(
+        lambda: offers.get_negotiation_for_offer(
+            actor_id=session.user_id,
+            offer_id=str(offer_id),
+        )
+    )
+
+
+@router.post("/offers/{offer_id}/respond")
+def respond_to_marketplace_offer(
+    offer_id: UUID,
+    payload: MarketplaceOfferRespondRequest,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    offers=Depends(get_marketplace_offers_service),
+):
+    return _offer_action(
+        lambda: offers.respond_to_offer(
+            actor_id=session.user_id,
+            offer_id=str(offer_id),
+            action=payload.action,
+            quantity=payload.quantity,
+            unit_price=payload.unit_price,
+            currency=payload.currency,
+            note=payload.note,
+        )
+    )
+
+
+@router.post("/offers/{offer_id}/add-to-cart")
+def add_accepted_marketplace_offer_to_cart(
+    offer_id: UUID,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    offers=Depends(get_marketplace_offers_service),
+    cart=Depends(get_marketplace_cart_service),
+):
+    cart_item_id = _offer_action(
+        lambda: offers.add_accepted_offer_to_cart(
+            buyer_id=session.user_id,
+            offer_id=str(offer_id),
+        )
+    )
+    updated_cart = _cart_action(
+        lambda: cart.get_cart(buyer_id=session.user_id)
+    )
+    return {
+        "cart_item_id": cart_item_id,
+        "cart": _cart_view(updated_cart),
+    }
+
+
+def _favorite_action(operation):
+    try:
+        return operation()
+    except InvalidMarketplaceFavoriteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except MarketplaceFavoriteProductNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/favorites")
+def list_marketplace_favorites(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=100000),
+    session=Depends(get_current_session),
+    favorites=Depends(get_marketplace_favorites_service),
+):
+    products = _favorite_action(
+        lambda: favorites.list_favorites(
+            user_id=session.user_id,
+            limit=limit,
+            offset=offset,
+        )
+    )
+    return {"favorites": [_product_view(product) for product in products]}
+
+
+@router.post("/favorites/{product_id}")
+def add_marketplace_favorite(
+    product_id: UUID,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    favorites=Depends(get_marketplace_favorites_service),
+):
+    _favorite_action(
+        lambda: favorites.add_favorite(
+            user_id=session.user_id,
+            product_id=str(product_id),
+        )
+    )
+    return {"favorited": True}
+
+
+@router.delete("/favorites/{product_id}")
+def remove_marketplace_favorite(
+    product_id: UUID,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    favorites=Depends(get_marketplace_favorites_service),
+):
+    _favorite_action(
+        lambda: favorites.remove_favorite(
+            user_id=session.user_id,
+            product_id=str(product_id),
+        )
+    )
+    return {"favorited": False}
 
 
 @router.get("/products")

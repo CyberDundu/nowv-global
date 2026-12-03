@@ -1248,3 +1248,45 @@ def test_get_message_for_forward_returns_none_when_unavailable():
     client.table_responses["nowv_messages"] = [[]]
 
     assert repository.get_message_for_forward(message_id=MESSAGE_ID) is None
+
+
+def test_list_incoming_messages_validates_marketplace_offer_id():
+    repository, client = make_repository()
+    offer_id = "22222222-2222-4222-8222-222222222222"
+
+    client.rpc_responses["nowv_get_incoming_messages"] = {
+        "server_time": "2026-11-25T14:02:00+00:00",
+        "messages": [{
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": OTHER_USER_ID,
+            "sender_display_name": "Other User",
+            "body": "Structured offer",
+            "created_at": "2026-11-25T14:01:00+00:00",
+            "marketplace_offer_id": offer_id,
+        }],
+    }
+
+    result = repository.list_incoming_messages(user_id=USER_ID)
+
+    assert result["messages"][0]["marketplace_offer_id"] == offer_id
+
+
+def test_list_incoming_messages_rejects_invalid_marketplace_offer_id():
+    repository, client = make_repository()
+
+    client.rpc_responses["nowv_get_incoming_messages"] = {
+        "server_time": "2026-11-25T14:02:00+00:00",
+        "messages": [{
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": OTHER_USER_ID,
+            "sender_display_name": "Other User",
+            "body": "Structured offer",
+            "created_at": "2026-11-25T14:01:00+00:00",
+            "marketplace_offer_id": "not-a-uuid",
+        }],
+    }
+
+    with pytest.raises(RuntimeError, match="incoming marketplace offer ID"):
+        repository.list_incoming_messages(user_id=USER_ID)

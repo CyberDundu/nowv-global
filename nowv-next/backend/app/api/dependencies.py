@@ -349,3 +349,100 @@ def get_marketplace_product_service():
             status_code=503,
             detail="Marketplace product service is not configured.",
         ) from exc
+
+def get_marketplace_cart_service():
+    try:
+        from app.repositories.supabase_marketplace_cart import (
+            SupabaseMarketplaceCartRepository,
+        )
+        from app.services.marketplace_cart import MarketplaceCartService
+
+        repository = SupabaseMarketplaceCartRepository(get_supabase_client())
+        return MarketplaceCartService(
+            repository,
+            get_marketplace_product_service(),
+        )
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace cart service is not configured.",
+        ) from exc
+
+
+def get_marketplace_order_confirmation_service():
+    try:
+        from app.repositories.supabase_marketplace_orders import (
+            SupabaseMarketplaceOrdersRepository,
+        )
+        from app.services.marketplace_orders import (
+            MarketplaceOrderConfirmationService,
+        )
+
+        repository = SupabaseMarketplaceOrdersRepository(
+            get_supabase_client()
+        )
+        return MarketplaceOrderConfirmationService(repository)
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace order confirmation service is not configured.",
+        ) from exc
+
+
+def get_marketplace_offers_service():
+    try:
+        from app.repositories.supabase_marketplace_offers import (
+            SupabaseMarketplaceOffersRepository,
+        )
+        from app.services.marketplace_offers import MarketplaceOffersService
+
+        repository = SupabaseMarketplaceOffersRepository(get_supabase_client())
+        return MarketplaceOffersService(repository)
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace offers service is not configured.",
+        ) from exc
+
+
+def get_marketplace_favorites_service():
+    try:
+        from app.repositories.supabase_marketplace_favorites import (
+            SupabaseMarketplaceFavoritesRepository,
+        )
+        from app.services.marketplace_favorites import (
+            MarketplaceFavoritesService,
+        )
+
+        repository = SupabaseMarketplaceFavoritesRepository(get_supabase_client())
+        return MarketplaceFavoritesService(
+            repository,
+            get_marketplace_product_service(),
+        )
+    except HTTPException:
+        raise
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Marketplace favourites service is not configured.",
+        ) from exc
+
+
+_exchange_rate_service = None
+
+
+def get_exchange_rate_service():
+    global _exchange_rate_service
+
+    if _exchange_rate_service is None:
+        from app.services.exchange_rates import ExchangeRateService
+
+        _exchange_rate_service = ExchangeRateService()
+
+    return _exchange_rate_service

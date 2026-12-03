@@ -1,3 +1,4 @@
+from uuid import UUID
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
@@ -222,6 +223,84 @@ class ProductUpdateRequest(BaseModel):
             raise ValueError("Available quantity cannot be null.")
         if "availability_status" in self.model_fields_set and self.availability_status is None:
             raise ValueError("Availability status cannot be null.")
+        return self
+
+
+class CartItemQuantityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    quantity: int = Field(ge=1, le=10000)
+
+
+
+class MarketplaceCartConfirmationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    idempotency_key: str = Field(min_length=36, max_length=36)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_idempotency_key(cls, value):
+        try:
+            return str(UUID(value))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError(
+                "A valid order confirmation UUID is required."
+            ) from None
+
+
+class MarketplaceOfferCreateRequest(BaseModel):
+    @field_validator("unit_price", mode="before")
+    @classmethod
+    def parse_unit_price(cls, value):
+        return _parse_decimal_input(value)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    conversation_id: str = Field(min_length=36, max_length=36)
+    product_id: str = Field(min_length=36, max_length=36)
+    quantity: int = Field(ge=1, le=10000)
+    unit_price: Decimal = Field(
+        gt=0, max_digits=20, decimal_places=6
+    )
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    note: str | None = Field(default=None, max_length=500)
+
+
+class MarketplaceOfferRespondRequest(BaseModel):
+    @field_validator("unit_price", mode="before")
+    @classmethod
+    def parse_unit_price(cls, value):
+        if value is None:
+            return None
+        return _parse_decimal_input(value)
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: Literal["accept", "reject", "counter"]
+    quantity: int | None = Field(default=None, ge=1, le=10000)
+    unit_price: Decimal | None = Field(
+        default=None, gt=0, max_digits=20, decimal_places=6
+    )
+    currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")
+    note: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def validate_response_terms(self):
+        terms = (self.quantity, self.unit_price, self.currency, self.note)
+        if self.action == "counter":
+            if (
+                self.quantity is None
+                or self.unit_price is None
+                or self.currency is None
+            ):
+                raise ValueError(
+                    "Counteroffers require quantity, unit price and currency."
+                )
+        elif any(value is not None for value in terms):
+            raise ValueError(
+                "Offer terms may only be supplied for a counteroffer."
+            )
         return self
 
 

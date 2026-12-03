@@ -71,7 +71,8 @@ type ChatMessage = {
   created_at: string
   edited_at?: string | null
   deleted_at?: string | null
-  message_type?: 'text' | 'voice' | 'attachment' | 'product'
+  message_type?: 'text' | 'voice' | 'attachment' | 'product' | 'marketplace_offer'
+  marketplace_offer_id?: string | null
   shared_product_snapshot?: ProductShareSnapshot | null
   attachment_mime_type?: string | null
   attachment_filename?: string | null
@@ -95,6 +96,74 @@ type ChatMessage = {
     body?: string | null
     message_type?: string
   }
+}
+
+type MarketplaceOfferProduct = {
+  product_id: string
+  seller_id: string
+  name: string
+  description: string | null
+  price: string | number
+  currency: string
+  available_quantity: number
+  availability_status: string
+  status?: string
+  offer_owner_label?: 'Your product' | 'Their product'
+  images: {
+    image_id: string
+    url: string
+    alt_text: string | null
+    display_order: number
+  }[]
+}
+
+type MarketplaceOfferRecord = {
+  offer_id: string
+  negotiation_id: string
+  parent_offer_id: string | null
+  offer_number: number
+  sender_id: string
+  recipient_id: string
+  quantity: number
+  unit_price: string | number
+  currency: string
+  note: string | null
+  status: 'pending' | 'accepted' | 'rejected' | 'countered' | 'expired'
+  expires_at: string
+  responded_at: string | null
+  created_at: string
+}
+
+type MarketplaceNegotiationRecord = {
+  negotiation_id: string
+  conversation_id: string
+  product_id: string
+  buyer_id: string
+  seller_id: string
+  status: 'open' | 'agreed' | 'closed'
+  created_at: string
+  updated_at: string
+}
+
+type MarketplaceNegotiationResponse = {
+  negotiation: MarketplaceNegotiationRecord
+  offers: MarketplaceOfferRecord[]
+}
+
+type MarketplaceOfferCreateResponse = {
+  result: 'created'
+  negotiation: MarketplaceNegotiationRecord
+  offer: MarketplaceOfferRecord
+  message_id: string
+}
+
+type MarketplaceOfferActionResponse = {
+  result: 'accepted' | 'rejected' | 'countered' | 'expired'
+  negotiation?: MarketplaceNegotiationRecord
+  negotiation_id?: string
+  previous_offer?: MarketplaceOfferRecord
+  offer?: MarketplaceOfferRecord
+  message_id?: string
 }
 
 type PendingVoiceUpload = {
@@ -258,6 +327,532 @@ function NowVSymbol({ small = false }: { small?: boolean }) {
   )
 }
 
+function formatMarketplaceOfferPrice(
+  value: string | number,
+  currency: string,
+): string {
+  const amount = Number(value)
+  if (!Number.isFinite(amount)) return `${value} ${currency}`
+
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency,
+      maximumFractionDigits: 6,
+    }).format(amount)
+  } catch {
+    return `${value} ${currency}`
+  }
+}
+
+function MarketplaceOfferCard({
+  offerId,
+  peerUserId,
+  onNewOfferMessage,
+}: {
+  offerId: string
+  peerUserId: string
+  onNewOfferMessage: (message: ChatMessage) => void
+}) {
+  const [negotiationData, setNegotiationData] =
+    useState<MarketplaceNegotiationResponse | null>(null)
+  const [product, setProduct] = useState<MarketplaceOfferProduct | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState('')
+  const [counterOpen, setCounterOpen] = useState(false)
+  const [counterQuantity, setCounterQuantity] = useState('1')
+  const [counterPrice, setCounterPrice] = useState('')
+  const [counterCurrency, setCounterCurrency] = useState('CNY')
+  const [counterNote, setCounterNote] = useState('')
+
+  const loadNegotiation = useCallback(
+    async (showLoading: boolean) => {
+      if (!offerId) return
+
+      if (showLoading) setLoading(true)
+
+      try {
+        const result = await apiRequest<MarketplaceNegotiationResponse>(
+          `/api/v1/marketplace/offers/${offerId}/negotiation`,
+        )
+        setNegotiationData(result)
+        setLoadError('')
+      } catch (err) {
+        if (showLoading) {
+          setLoadError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load this offer.',
+          )
+        }
+      } finally {
+        if (showLoading) setLoading(false)
+      }
+    },
+    [offerId],
+  )
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadNegotiation(true)
+    }, 0)
+
+    return () => window.clearTimeout(timer)
+  }, [loadNegotiation])
+
+  const negotiation = negotiationData?.negotiation ?? null
+  const offer =
+    negotiationData?.offers.find((item) => item.offer_id === offerId) ?? null
+
+  useEffect(() => {
+    const productId = negotiation?.product_id
+    if (!productId) return
+
+    let active = true
+
+    void apiRequest<{ product: MarketplaceOfferProduct }>(
+      `/api/v1/marketplace/products/${productId}`,
+    )
+      .then((result) => {
+        if (active) setProduct(result.product)
+      })
+      .catch(() => {
+        if (active) setProduct(null)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [negotiation?.product_id])
+
+  // Keep pending offers current while the conversation is open.
+  useEffect(() => {
+    if (offer?.status !== 'pending') return
+
+    const timer = window.setInterval(() => {
+      void loadNegotiation(false)
+    }, 10000)
+
+    return () => window.clearInterval(timer)
+  }, [offer?.status, loadNegotiation])
+
+  async function respondToOffer(
+    action: 'accept' | 'reject' | 'counter',
+    terms?: {
+      quantity: number
+      unit_price: string
+      currency: string
+      note: string | null
+    },
+  ) {
+    if (!offer) return
+
+    setBusy(action)
+    setActionError('')
+    setNotice('')
+
+    try {
+      const result = await apiRequest<MarketplaceOfferActionResponse>(
+        `/api/v1/marketplace/offers/${offer.offer_id}/respond`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            action,
+            ...(terms ?? {}),
+          }),
+        },
+      )
+
+      if (
+        result.result === 'countered' &&
+        result.offer &&
+        result.message_id &&
+        result.negotiation
+      ) {
+        onNewOfferMessage({
+          message_id: result.message_id,
+          conversation_id: result.negotiation.conversation_id,
+          sender_id: result.offer.sender_id,
+          body: 'Structured offer',
+          created_at: result.offer.created_at,
+          message_type: 'marketplace_offer',
+          marketplace_offer_id: result.offer.offer_id,
+        })
+        setNotice('Counteroffer sent.')
+        setCounterOpen(false)
+      } else if (result.result === 'accepted') {
+        setNotice('Offer accepted.')
+      } else if (result.result === 'rejected') {
+        setNotice('Offer rejected.')
+      } else if (result.result === 'expired') {
+        setNotice('This offer expired before your response was recorded.')
+      }
+
+      await loadNegotiation(false)
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to respond to this offer.',
+      )
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function addAcceptedOfferToCart() {
+    if (!offer) return
+
+    setBusy('cart')
+    setActionError('')
+    setNotice('')
+
+    try {
+      await apiRequest<{ cart_item_id: string; cart: unknown }>(
+        `/api/v1/marketplace/offers/${offer.offer_id}/add-to-cart`,
+        { method: 'POST' },
+      )
+      setNotice('Accepted offer added to My Cart.')
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to add this offer to cart.',
+      )
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (!offerId) {
+    return (
+      <div className="min-w-[220px] rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+        This offer card is missing its offer reference.
+      </div>
+    )
+  }
+
+  if (loading) {
+    return (
+      <div className="min-w-[240px] rounded-xl border border-gray-200 bg-white p-4 text-xs text-gray-500">
+        Loading structured offer…
+      </div>
+    )
+  }
+
+  if (loadError || !negotiation || !offer) {
+    return (
+      <div className="min-w-[240px] rounded-xl border border-red-200 bg-white p-3 text-xs text-red-700">
+        {loadError || 'Offer details are unavailable.'}
+        <button
+          type="button"
+          onClick={() => void loadNegotiation(true)}
+          className="ml-2 font-semibold underline"
+        >
+          Retry
+        </button>
+      </div>
+    )
+  }
+
+  // This is a direct two-person conversation. The peer's ID lets us
+  // determine which side of the negotiation belongs to the current user.
+  const currentUserIsRecipient = offer.recipient_id !== peerUserId
+  const currentUserIsBuyer = negotiation.buyer_id !== peerUserId
+
+  const statusLabels: Record<MarketplaceOfferRecord['status'], string> = {
+    pending: 'Awaiting response',
+    accepted: 'Accepted',
+    rejected: 'Rejected',
+    countered: 'Countered',
+    expired: 'Expired',
+  }
+
+  return (
+    <div className="w-[min(360px,72vw)] min-w-[240px] overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-800 shadow-sm">
+      <div className="flex items-start justify-between gap-3 border-b border-gray-100 bg-[#FAFAF8] px-3 py-3">
+        <div className="min-w-0">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-[#D85F12]">
+            Structured offer
+          </p>
+          <p className="mt-1 break-words text-sm font-semibold text-gray-900">
+            {product?.name || 'Marketplace product'}
+          </p>
+          <p className="mt-1 text-[11px] text-gray-500">
+            Offer #{offer.offer_number}
+          </p>
+        </div>
+        <span
+          className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-semibold ${
+            offer.status === 'accepted'
+              ? 'bg-green-100 text-green-800'
+              : offer.status === 'pending'
+                ? 'bg-amber-100 text-amber-800'
+                : offer.status === 'rejected' || offer.status === 'expired'
+                  ? 'bg-gray-100 text-gray-600'
+                  : 'bg-blue-100 text-blue-800'
+          }`}
+        >
+          {statusLabels[offer.status]}
+        </span>
+      </div>
+
+      {product?.images?.[0]?.url && (
+        <img
+          src={product.images[0].url}
+          alt={product.images[0].alt_text || product.name}
+          loading="lazy"
+          className="h-32 w-full bg-gray-50 object-cover"
+        />
+      )}
+
+      <div className="space-y-3 p-3">
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <p className="text-[10px] font-medium uppercase tracking-wide text-gray-400">
+              Quantity
+            </p>
+            <p className="mt-1 text-sm font-semibold">{offer.quantity}</p>
+          </div>
+          <div>
+            <p className="text-[10px] font-medium uppercase tracking-wide text-gray-400">
+              Unit price
+            </p>
+            <p className="mt-1 break-words text-sm font-semibold">
+              {formatMarketplaceOfferPrice(offer.unit_price, offer.currency)}
+            </p>
+          </div>
+        </div>
+
+        <div className="rounded-lg bg-gray-50 px-3 py-2">
+          <p className="text-[10px] font-medium uppercase tracking-wide text-gray-400">
+            Offer subtotal
+          </p>
+          <p className="mt-1 text-base font-bold text-gray-900">
+            {formatMarketplaceOfferPrice(
+              Number(offer.unit_price) * offer.quantity,
+              offer.currency,
+            )}
+          </p>
+          <p className="mt-1 text-[10px] text-gray-500">
+            Shipping and payment are not included.
+          </p>
+        </div>
+
+        {offer.note && (
+          <div>
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">
+              Note
+            </p>
+            <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-gray-700">
+              {offer.note}
+            </p>
+          </div>
+        )}
+
+        {offer.status === 'pending' && (
+          <p className="text-[10px] text-gray-500">
+            Expires {new Date(offer.expires_at).toLocaleString()}
+          </p>
+        )}
+
+        {offer.status === 'pending' && currentUserIsRecipient && (
+          <div className="space-y-2 border-t border-gray-100 pt-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void respondToOffer('accept')}
+                disabled={Boolean(busy)}
+                className="rounded-lg bg-[#075E46] px-3 py-2 text-xs font-semibold text-white hover:bg-[#064E3B] disabled:opacity-40"
+              >
+                {busy === 'accept' ? 'Accepting…' : 'Accept'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void respondToOffer('reject')}
+                disabled={Boolean(busy)}
+                className="rounded-lg border border-gray-200 px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-40"
+              >
+                {busy === 'reject' ? 'Rejecting…' : 'Reject'}
+              </button>
+            </div>
+
+            {!counterOpen ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setCounterQuantity(String(offer.quantity))
+                  setCounterPrice(String(offer.unit_price))
+                  setCounterCurrency(offer.currency)
+                  setCounterNote('')
+                  setCounterOpen(true)
+                  setActionError('')
+                }}
+                disabled={Boolean(busy)}
+                className="w-full rounded-lg border border-[#075E46] px-3 py-2 text-xs font-semibold text-[#075E46] hover:bg-green-50 disabled:opacity-40"
+              >
+                Make a counteroffer
+              </button>
+            ) : (
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  void respondToOffer('counter', {
+                    quantity: Number(counterQuantity),
+                    unit_price: counterPrice,
+                    currency: counterCurrency.trim().toUpperCase(),
+                    note: counterNote.trim() || null,
+                  })
+                }}
+                className="space-y-2 rounded-lg border border-gray-200 p-3"
+              >
+                <p className="text-xs font-semibold text-gray-800">
+                  Your counteroffer
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="text-[10px] font-medium text-gray-500">
+                    Quantity
+                    <input
+                      type="number"
+                      min="1"
+                      max="10000"
+                      step="1"
+                      required
+                      value={counterQuantity}
+                      onChange={(event) => setCounterQuantity(event.target.value)}
+                      className="mt-1 w-full rounded-lg border border-gray-200 px-2 py-2 text-xs text-gray-900"
+                    />
+                  </label>
+                  <label className="text-[10px] font-medium text-gray-500">
+                    Unit price
+                    <input
+                      type="number"
+                      min="0.000001"
+                      step="0.000001"
+                      required
+                      value={counterPrice}
+                      onChange={(event) => setCounterPrice(event.target.value)}
+                      className="mt-1 w-full rounded-lg border border-gray-200 px-2 py-2 text-xs text-gray-900"
+                    />
+                  </label>
+                </div>
+                <label className="block text-[10px] font-medium text-gray-500">
+                  Currency
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={3}
+                    pattern="[A-Z]{3}"
+                    value={counterCurrency}
+                    onChange={(event) =>
+                      setCounterCurrency(event.target.value.toUpperCase())
+                    }
+                    className="mt-1 w-full rounded-lg border border-gray-200 px-2 py-2 text-xs uppercase text-gray-900"
+                  />
+                </label>
+                <label className="block text-[10px] font-medium text-gray-500">
+                  Note (optional)
+                  <textarea
+                    rows={2}
+                    maxLength={500}
+                    value={counterNote}
+                    onChange={(event) => setCounterNote(event.target.value)}
+                    className="mt-1 w-full resize-y rounded-lg border border-gray-200 px-2 py-2 text-xs text-gray-900"
+                  />
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    disabled={Boolean(busy)}
+                    className="flex-1 rounded-lg bg-[#075E46] px-3 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                  >
+                    {busy === 'counter' ? 'Sending…' : 'Send counteroffer'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCounterOpen(false)}
+                    disabled={Boolean(busy)}
+                    className="rounded-lg border border-gray-200 px-3 py-2 text-xs text-gray-600"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+
+        {offer.status === 'accepted' && currentUserIsBuyer && (
+          <button
+            type="button"
+            onClick={() => void addAcceptedOfferToCart()}
+            disabled={Boolean(busy)}
+            className="w-full rounded-lg bg-[#075E46] px-3 py-2 text-xs font-semibold text-white hover:bg-[#064E3B] disabled:opacity-40"
+          >
+            {busy === 'cart' ? 'Adding to cart…' : 'Add accepted offer to My Cart'}
+          </button>
+        )}
+
+        {offer.status === 'accepted' && !currentUserIsBuyer && (
+          <p className="text-xs font-medium text-green-700">
+            The buyer can add this accepted offer to their cart.
+          </p>
+        )}
+
+        <details className="border-t border-gray-100 pt-2">
+          <summary className="cursor-pointer text-[11px] font-semibold text-gray-600">
+            Negotiation history ({negotiationData?.offers.length ?? 0})
+          </summary>
+          <div className="mt-2 space-y-2">
+            {negotiationData?.offers.map((historyOffer) => (
+              <div
+                key={historyOffer.offer_id}
+                className={`rounded-lg border p-2 ${
+                  historyOffer.offer_id === offer.offer_id
+                    ? 'border-[#075E46]/40 bg-green-50/50'
+                    : 'border-gray-100 bg-gray-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-semibold text-gray-700">
+                    Offer #{historyOffer.offer_number}
+                  </span>
+                  <span className="text-[10px] text-gray-500">
+                    {statusLabels[historyOffer.status]}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs font-medium text-gray-800">
+                  {historyOffer.quantity} ×{' '}
+                  {formatMarketplaceOfferPrice(
+                    historyOffer.unit_price,
+                    historyOffer.currency,
+                  )}
+                </p>
+                {historyOffer.note && (
+                  <p className="mt-1 whitespace-pre-wrap break-words text-[10px] text-gray-500">
+                    {historyOffer.note}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </details>
+
+        {notice && (
+          <p role="status" className="text-xs font-medium text-green-700">
+            {notice}
+          </p>
+        )}
+        {actionError && (
+          <p role="alert" className="text-xs text-red-600">
+            {actionError}
+          </p>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function MessagingWorkspace({
   currentUser,
   onLogout,
@@ -309,6 +904,19 @@ function MessagingWorkspace({
   const [attachmentCaption, setAttachmentCaption] = useState('')
   const [attachmentPreviewUrls, setAttachmentPreviewUrls] = useState<Record<string, string>>({})
   const [draft, setDraft] = useState('')
+  const [offerComposerOpen, setOfferComposerOpen] = useState(false)
+  const [offerComposerConversationId, setOfferComposerConversationId] =
+    useState<string | null>(null)
+  const [offerProducts, setOfferProducts] = useState<MarketplaceOfferProduct[]>([])
+  const [offerProductsLoading, setOfferProductsLoading] = useState(false)
+  const [offerProductId, setOfferProductId] = useState('')
+  const [offerQuantity, setOfferQuantity] = useState('1')
+  const [offerUnitPrice, setOfferUnitPrice] = useState('')
+  const [offerCurrency, setOfferCurrency] = useState('CNY')
+  const [offerNote, setOfferNote] = useState('')
+  const [offerSubmitting, setOfferSubmitting] = useState(false)
+  const [offerComposerError, setOfferComposerError] = useState('')
+  const [offerNotice, setOfferNotice] = useState('')
   const [contextMenuMessageId, setContextMenuMessageId] = useState<string | null>(null)
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null)
   const [forwardingMessage, setForwardingMessage] = useState<ChatMessage | null>(null)
@@ -371,6 +979,144 @@ function MessagingWorkspace({
 
   const selectedConversationId =
     selectedConversation?.conversation_id ?? null
+
+  const selectedOfferProduct =
+    offerProducts.find((product) => product.product_id === offerProductId) ?? null
+  const offerComposerVisible =
+    offerComposerOpen && offerComposerConversationId === selectedConversationId
+
+  function appendMarketplaceOfferMessage(message: ChatMessage) {
+    setMessages((current) => {
+      if (current.some((item) => item.message_id === message.message_id)) {
+        return current
+      }
+
+      return [...current, message].sort((a, b) => {
+        const first = Date.parse(a.created_at)
+        const second = Date.parse(b.created_at)
+        return (Number.isFinite(first) ? first : 0) -
+          (Number.isFinite(second) ? second : 0)
+      })
+    })
+  }
+
+  async function openOfferComposer() {
+    if (!selectedConversation) return
+
+    const conversationId = selectedConversation.conversation_id
+    const peerUserId = selectedConversation.other_user.nowv_id
+
+    setOfferComposerConversationId(conversationId)
+    setOfferComposerOpen(true)
+    setOfferComposerError('')
+    setOfferNotice('')
+    setOfferProductsLoading(true)
+
+    try {
+      const [myResult, peerResult] = await Promise.all([
+        apiRequest<{ products: MarketplaceOfferProduct[] }>(
+          '/api/v1/marketplace/my-products?limit=100&offset=0',
+        ),
+        apiRequest<{ products: MarketplaceOfferProduct[] }>(
+          `/api/v1/marketplace/products?limit=100&offset=0&seller_id=${encodeURIComponent(peerUserId)}`,
+        ),
+      ])
+
+      if (selectedConversationId !== conversationId) return
+
+      const myActiveProducts = (myResult.products ?? [])
+        .filter((product) => product.status === 'active')
+        .map((product) => ({
+          ...product,
+          offer_owner_label: 'Your product' as const,
+        }))
+
+      const peerActiveProducts = (peerResult.products ?? [])
+        .filter((product) => !product.status || product.status === 'active')
+        .map((product) => ({
+          ...product,
+          offer_owner_label: 'Their product' as const,
+        }))
+
+      const availableProducts = Array.from(
+        new Map(
+          [...myActiveProducts, ...peerActiveProducts].map((product) => [
+            product.product_id,
+            product,
+          ]),
+        ).values(),
+      )
+
+      setOfferProducts(availableProducts)
+
+      const firstProduct = availableProducts[0]
+      if (firstProduct) {
+        setOfferProductId(firstProduct.product_id)
+        setOfferQuantity('1')
+        setOfferUnitPrice(String(firstProduct.price))
+        setOfferCurrency(firstProduct.currency.toUpperCase())
+      } else {
+        setOfferProductId('')
+        setOfferUnitPrice('')
+      }
+    } catch (err) {
+      setOfferComposerError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load the other participant’s active products.',
+      )
+    } finally {
+      setOfferProductsLoading(false)
+    }
+  }
+
+  async function submitMarketplaceOffer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    if (!selectedConversation || !selectedOfferProduct) return
+
+    setOfferSubmitting(true)
+    setOfferComposerError('')
+    setOfferNotice('')
+
+    try {
+      const result = await apiRequest<MarketplaceOfferCreateResponse>(
+        '/api/v1/marketplace/offers',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            conversation_id: selectedConversation.conversation_id,
+            product_id: selectedOfferProduct.product_id,
+            quantity: Number(offerQuantity),
+            unit_price: offerUnitPrice,
+            currency: offerCurrency.trim().toUpperCase(),
+            note: offerNote.trim() || null,
+          }),
+        },
+      )
+
+      appendMarketplaceOfferMessage({
+        message_id: result.message_id,
+        conversation_id: result.negotiation.conversation_id,
+        sender_id: result.offer.sender_id,
+        body: 'Structured offer',
+        created_at: result.offer.created_at,
+        message_type: 'marketplace_offer',
+        marketplace_offer_id: result.offer.offer_id,
+      })
+
+      setOfferComposerOpen(false)
+      setOfferNotice('Structured offer sent in this conversation.')
+      setOfferNote('')
+    } catch (err) {
+      setOfferComposerError(
+        err instanceof Error ? err.message : 'Unable to create this offer.',
+      )
+    } finally {
+      setOfferSubmitting(false)
+    }
+  }
+
 
   // Clear the previous conversation's typing state when switching chats.
   useEffect(() => {
@@ -2945,20 +3691,40 @@ function MessagingWorkspace({
                       className={`flex ${isMine ? 'justify-end' : 'justify-start'}`}
                     >
                       <div
-                        onContextMenu={(event) => {
-                          event.preventDefault()
-                          openMessageMenu(message.message_id)
-                        }}
-                        onTouchStart={() => {
-                          clearMessageLongPress()
-                          messageLongPressTimerRef.current = setTimeout(
-                            () => openMessageMenu(message.message_id),
-                            550,
-                          )
-                        }}
-                        onTouchEnd={clearMessageLongPress}
-                        onTouchMove={clearMessageLongPress}
-                        onTouchCancel={clearMessageLongPress}
+                        onContextMenu={
+                          message.message_type === 'marketplace_offer'
+                            ? undefined
+                            : (event) => {
+                                event.preventDefault()
+                                openMessageMenu(message.message_id)
+                              }
+                        }
+                        onTouchStart={
+                          message.message_type === 'marketplace_offer'
+                            ? undefined
+                            : () => {
+                                clearMessageLongPress()
+                                messageLongPressTimerRef.current = setTimeout(
+                                  () => openMessageMenu(message.message_id),
+                                  550,
+                                )
+                              }
+                        }
+                        onTouchEnd={
+                          message.message_type === 'marketplace_offer'
+                            ? undefined
+                            : clearMessageLongPress
+                        }
+                        onTouchMove={
+                          message.message_type === 'marketplace_offer'
+                            ? undefined
+                            : clearMessageLongPress
+                        }
+                        onTouchCancel={
+                          message.message_type === 'marketplace_offer'
+                            ? undefined
+                            : clearMessageLongPress
+                        }
                         className={`relative max-w-[85%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[72%] ${
                           isMine
                             ? 'rounded-br-md bg-[#075E46] text-white'
@@ -2969,6 +3735,12 @@ function MessagingWorkspace({
                           <p className="text-sm italic opacity-70">
                             This message was deleted
                           </p>
+                        ) : message.message_type === 'marketplace_offer' ? (
+                          <MarketplaceOfferCard
+                            offerId={message.marketplace_offer_id ?? ''}
+                            peerUserId={selectedConversation.other_user.nowv_id}
+                            onNewOfferMessage={appendMarketplaceOfferMessage}
+                          />
                         ) : message.message_type === 'product' ? (
                           <div className="min-w-[220px] max-w-sm overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-800">
                             {message.shared_product_snapshot?.images?.[0] && (
@@ -3264,7 +4036,8 @@ function MessagingWorkspace({
                             </p>
                           </div>
                         )}
-                        {contextMenuMessageId === message.message_id && (
+                        {contextMenuMessageId === message.message_id &&
+                          message.message_type !== 'marketplace_offer' && (
                           <div
                             role="menu"
                             aria-label="Message actions"
@@ -3427,6 +4200,207 @@ function MessagingWorkspace({
                   </button>
                 </div>
               )}
+              {offerComposerVisible && (
+                <div className="mx-auto mb-3 w-full max-w-3xl rounded-xl border border-[#075E46]/20 bg-white p-4 shadow-sm">
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-semibold text-gray-900">
+                        Make a structured offer
+                      </p>
+                      <p className="mt-1 text-[11px] text-gray-500">
+                        Offer terms are recorded separately from ordinary chat messages.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOfferComposerOpen(false)}
+                      className="rounded-lg px-2 py-1 text-xs text-gray-500 hover:bg-gray-100"
+                    >
+                      Close
+                    </button>
+                  </div>
+
+                  {offerProductsLoading ? (
+                    <p role="status" className="py-3 text-xs text-gray-500">
+                      Loading active products…
+                    </p>
+                  ) : offerProducts.length === 0 ? (
+                    <p className="rounded-lg bg-gray-50 p-3 text-xs leading-5 text-gray-600">
+                      Neither participant has an active marketplace product available for an offer in this conversation.
+                    </p>
+                  ) : (
+                    <form
+                      onSubmit={(event) => void submitMarketplaceOffer(event)}
+                      className="space-y-3"
+                    >
+                      <label className="block text-xs font-medium text-gray-600">
+                        Product
+                        <select
+                          required
+                          value={offerProductId}
+                          onChange={(event) => {
+                            const nextProduct = offerProducts.find(
+                              (product) => product.product_id === event.target.value,
+                            )
+                            setOfferProductId(event.target.value)
+                            if (nextProduct) {
+                              setOfferUnitPrice(String(nextProduct.price))
+                              setOfferCurrency(nextProduct.currency.toUpperCase())
+                            }
+                          }}
+                          className="mt-1 w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-[#075E46]"
+                        >
+                          {offerProducts.map((product) => (
+                            <option key={product.product_id} value={product.product_id}>
+                              {product.name} · {product.offer_owner_label} · {product.price} {product.currency}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      {selectedOfferProduct && (
+                        <div className="flex items-center gap-3 rounded-lg bg-gray-50 p-2">
+                          {selectedOfferProduct.images?.[0]?.url && (
+                            <img
+                              src={selectedOfferProduct.images[0].url}
+                              alt={
+                                selectedOfferProduct.images[0].alt_text ||
+                                selectedOfferProduct.name
+                              }
+                              className="h-12 w-12 rounded-lg object-cover"
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold text-gray-800">
+                              {selectedOfferProduct.name}
+                            </p>
+                            <p className="mt-1 text-[10px] text-gray-500">
+                              Listed price: {selectedOfferProduct.price}{' '}
+                              {selectedOfferProduct.currency}
+                              {' · '}
+                              {selectedOfferProduct.availability_status.replaceAll('_', ' ')}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <label className="text-xs font-medium text-gray-600">
+                          Quantity
+                          <input
+                            type="number"
+                            min="1"
+                            max="10000"
+                            step="1"
+                            required
+                            value={offerQuantity}
+                            onChange={(event) => setOfferQuantity(event.target.value)}
+                            className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900"
+                          />
+                        </label>
+                        <label className="text-xs font-medium text-gray-600 sm:col-span-1">
+                          Unit price
+                          <input
+                            type="number"
+                            min="0.000001"
+                            step="0.000001"
+                            required
+                            value={offerUnitPrice}
+                            onChange={(event) => setOfferUnitPrice(event.target.value)}
+                            className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900"
+                          />
+                        </label>
+                        <label className="text-xs font-medium text-gray-600">
+                          Currency
+                          <input
+                            type="text"
+                            required
+                            minLength={3}
+                            maxLength={3}
+                            pattern="[A-Z]{3}"
+                            value={offerCurrency}
+                            onChange={(event) =>
+                              setOfferCurrency(event.target.value.toUpperCase())
+                            }
+                            className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 text-sm uppercase text-gray-900"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="block text-xs font-medium text-gray-600">
+                        Note (optional)
+                        <textarea
+                          rows={2}
+                          maxLength={500}
+                          value={offerNote}
+                          onChange={(event) => setOfferNote(event.target.value)}
+                          placeholder="Add details about this offer"
+                          className="mt-1 w-full resize-y rounded-lg border border-gray-200 px-3 py-2 text-sm text-gray-900 outline-none focus:border-[#075E46]"
+                        />
+                      </label>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-[10px] text-gray-400">
+                          Offers remain valid for 48 hours. Shipping and payment are handled separately.
+                        </p>
+                        <button
+                          type="submit"
+                          disabled={
+                            offerSubmitting ||
+                            !offerProductId ||
+                            !Number.isInteger(Number(offerQuantity)) ||
+                            Number(offerQuantity) < 1 ||
+                            Number(offerQuantity) > 10000 ||
+                            !Number.isFinite(Number(offerUnitPrice)) ||
+                            Number(offerUnitPrice) <= 0 ||
+                            !/^[A-Z]{3}$/.test(offerCurrency.trim().toUpperCase())
+                          }
+                          className="rounded-lg bg-[#075E46] px-4 py-2 text-xs font-semibold text-white hover:bg-[#064E3B] disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {offerSubmitting ? 'Sending offer…' : 'Send offer'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {offerComposerError && (
+                    <p role="alert" className="mt-3 text-xs text-red-600">
+                      {offerComposerError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-3">
+                <div className="min-w-0">
+                  {offerNotice && (
+                    <p role="status" className="truncate text-[11px] text-green-700">
+                      {offerNotice}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (offerComposerVisible) {
+                      setOfferComposerOpen(false)
+                    } else {
+                      void openOfferComposer()
+                    }
+                  }}
+                  disabled={
+                    !selectedConversation ||
+                    sending ||
+                    attachmentSending ||
+                    voiceSending ||
+                    isRecording
+                  }
+                  className="shrink-0 rounded-lg border border-[#075E46]/30 bg-white px-3 py-2 text-xs font-semibold text-[#075E46] hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {offerComposerVisible ? 'Close offer' : '＋ Make offer'}
+                </button>
+              </div>
+
               <form
                 onSubmit={(event) => void sendMessage(event)}
                 className="mx-auto flex max-w-3xl items-end gap-3"
