@@ -280,19 +280,23 @@ export default function Marketplace({
   onMessageSeller,
   creatingConversation,
   onBackToChats,
+  initialProductId,
+  onProductSelectionChange,
 }: {
   onMessageSeller: (seller: MarketplaceSeller, productId: string) => void
   creatingConversation: boolean
   onBackToChats: () => void
+  initialProductId: string | null
+  onProductSelectionChange: (productId: string | null) => void
 }) {
   const [query, setQuery] = useState('')
   const [appliedQuery, setAppliedQuery] = useState('')
   const [products, setProducts] = useState<Product[]>([])
-  const [selectedProductId, setSelectedProductId] = useState<string | null>(null)
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(initialProductId)
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
-  const [detailLoading, setDetailLoading] = useState(false)
+  const [detailLoading, setDetailLoading] = useState(Boolean(initialProductId))
   const [error, setError] = useState('')
   const [detailError, setDetailError] = useState('')
   const [offset, setOffset] = useState(0)
@@ -451,11 +455,21 @@ export default function Marketplace({
     }
   }, [selectedProductId])
 
+  function updateSelectedProduct(productId: string | null) {
+    setSelectedProductId(productId)
+    onProductSelectionChange(productId)
+  }
+
+  function closeProduct() {
+    updateSelectedProduct(null)
+    setSelectedProduct(null)
+  }
+
   function openProduct(productId: string) {
     setSelectedProduct(null)
     setDetailError('')
     setDetailLoading(true)
-    setSelectedProductId(productId)
+    updateSelectedProduct(productId)
   }
 
   async function toggleFavorite(product: Product) {
@@ -633,7 +647,7 @@ export default function Marketplace({
     event.preventDefault()
     setShowCart(false)
     setShowFavorites(false)
-    setSelectedProductId(null)
+    closeProduct()
     setOffset(0)
     setProducts([])
     setAppliedQuery(query.trim().slice(0, 100))
@@ -1161,7 +1175,7 @@ export default function Marketplace({
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-5"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setSelectedProductId(null)
+            if (event.target === event.currentTarget) closeProduct()
           }}
         >
           <section
@@ -1176,7 +1190,7 @@ export default function Marketplace({
               </p>
               <button
                 type="button"
-                onClick={() => setSelectedProductId(null)}
+                onClick={closeProduct}
                 aria-label="Close product details"
                 className="rounded-lg px-3 py-2 text-lg text-gray-500 hover:bg-gray-100"
               >

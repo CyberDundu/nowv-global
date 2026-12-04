@@ -114,3 +114,44 @@ def test_actual_postgrest_request_sends_apikey_and_authorization():
     assert request.headers["apikey"] == "local-test-secret"
     assert request.headers["authorization"] == "Bearer local-test-secret"
     assert request.url.path == "/rest/v1/nowv_users"
+
+def test_actual_postgrest_request_sends_secret_key_without_bearer():
+    import httpx
+    from postgrest import SyncPostgrestClient
+
+    config = Settings(
+        _env_file=None,
+        supabase_url="https://example.supabase.co",
+        supabase_service_key="sb_secret_test-secret",
+    )
+    captured_requests = []
+
+    def mock_handler(request):
+        captured_requests.append(request)
+        return httpx.Response(200, json=[])
+
+    def build_mock_client(*, base_url, headers):
+        http_client = httpx.Client(
+            transport=httpx.MockTransport(mock_handler)
+        )
+        return SyncPostgrestClient(
+            base_url=base_url,
+            headers=headers,
+            http_client=http_client,
+        )
+
+    with patch(
+        "app.core.supabase.SyncPostgrestClient",
+        side_effect=build_mock_client,
+    ):
+        client = create_supabase_client(config)
+
+    try:
+        client.from_("nowv_users").select("nowv_id").execute()
+    finally:
+        client.aclose()
+
+    assert len(captured_requests) == 1
+    request = captured_requests[0]
+    assert request.headers["apikey"] == "sb_secret_test-secret"
+    assert "authorization" not in request.headers

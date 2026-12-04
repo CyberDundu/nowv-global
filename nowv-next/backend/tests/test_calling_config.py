@@ -33,6 +33,8 @@ def make_production_settings(**overrides):
         "session_cookie_secure": True,
         "rate_limit_hmac_secret": "test-rate-limit-secret-32-bytes-minimum",
         "trusted_origins": ["https://app.example.com"],
+        "supabase_url": "https://nowv-test.supabase.co",
+        "supabase_service_key": "test-service-role-key",
         "smtp_host": "mail.example.com",
         "smtp_username": "demo@example.com",
         "smtp_password": "test-smtp-password",

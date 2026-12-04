@@ -193,7 +193,7 @@ class SupabaseVoiceStorage:
         path = self._safe_path(relative)
 
         try:
-            bucket = self.storage_client.storage.from_(
+            bucket = self.storage_client.from_(
                 SUPABASE_VOICE_BUCKET
             )
             bucket.upload(
@@ -216,7 +216,7 @@ class SupabaseVoiceStorage:
         path = self._safe_path(storage_path)
 
         try:
-            bucket = self.storage_client.storage.from_(
+            bucket = self.storage_client.from_(
                 SUPABASE_VOICE_BUCKET
             )
             content = bucket.download(path)
@@ -237,7 +237,7 @@ class SupabaseVoiceStorage:
         path = self._safe_path(storage_path)
 
         try:
-            bucket = self.storage_client.storage.from_(
+            bucket = self.storage_client.from_(
                 SUPABASE_VOICE_BUCKET
             )
             bucket.remove([path])

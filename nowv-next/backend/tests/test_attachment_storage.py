@@ -4,6 +4,7 @@ from app.services.attachment_storage import (
     ATTACHMENT_TYPES,
     AttachmentStorageError,
     PrivateAttachmentStorage,
+    SupabaseAttachmentStorage,
     validate_attachment,
 )
 
@@ -149,3 +150,104 @@ def test_storage_rejects_symlinked_conversation_directory(tmp_path):
             filename="file.pdf",
             content=b"%PDF-1.7\ncontent",
         )
+
+
+class FakeAttachmentBucket:
+    def __init__(self):
+        self.upload_calls = []
+        self.download_result = b"%PDF-1.7\\nprivate document"
+        self.remove_calls = []
+
+    def upload(self, path, content, options):
+        self.upload_calls.append((path, content, options))
+
+    def download(self, path):
+        return self.download_result
+
+    def remove(self, paths):
+        self.remove_calls.append(paths)
+
+
+class FakeAttachmentStorage:
+    def __init__(self):
+        self.bucket = FakeAttachmentBucket()
+        self.bucket_names = []
+
+    def from_(self, name):
+        self.bucket_names.append(name)
+        return self.bucket
+
+
+class FakeAttachmentSupabaseClient:
+    def __init__(self):
+        self.storage = FakeAttachmentStorage()
+
+    def from_(self, name):
+        return self.storage.from_(name)
+
+
+def test_supabase_attachment_storage_save_read_delete():
+    client = FakeAttachmentSupabaseClient()
+    storage = SupabaseAttachmentStorage(client)
+    conversation_id = "12345678-1234-5678-1234-567812345678"
+    content = b"%PDF-1.7\\nprivate document"
+
+    path, info = storage.save(
+        conversation_id=conversation_id,
+        filename="contract.pdf",
+        content=content,
+    )
+
+    assert path.startswith(conversation_id + "/")
+    assert path.endswith(".pdf")
+    assert info["mime_type"] == "application/pdf"
+    assert info["kind"] == "document"
+
+    uploaded_path, uploaded_content, options = (
+        client.storage.bucket.upload_calls[0]
+    )
+    assert uploaded_path == path
+    assert uploaded_content == content
+    assert options["content-type"] == "application/pdf"
+    assert options["upsert"] == "false"
+    assert client.storage.bucket_names == [
+        "nowv-message-attachments"
+    ]
+
+    assert storage.read(path) == content
+
+    storage.delete(path)
+    assert client.storage.bucket.remove_calls == [[path]]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../outside.pdf",
+        "/etc/passwd",
+        "not-a-uuid/file.pdf",
+        "12345678-1234-5678-1234-567812345678/../../outside.pdf",
+        "12345678-1234-5678-1234-567812345678/file.exe",
+    ],
+)
+def test_supabase_attachment_storage_rejects_unsafe_paths(path):
+    client = FakeAttachmentSupabaseClient()
+    storage = SupabaseAttachmentStorage(client)
+
+    with pytest.raises(AttachmentStorageError):
+        storage.read(path)
+
+    assert client.storage.bucket_names == []
+
+
+def test_supabase_attachment_storage_rejects_invalid_download_size():
+    client = FakeAttachmentSupabaseClient()
+    client.storage.bucket.download_result = b""
+    storage = SupabaseAttachmentStorage(client)
+    path = (
+        "12345678-1234-5678-1234-567812345678/"
+        "12345678-1234-5678-1234-567812345678.pdf"
+    )
+
+    with pytest.raises(AttachmentStorageError):
+        storage.read(path)

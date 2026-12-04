@@ -15,6 +15,7 @@ if os.getenv("NOWV_RUN_SUPABASE_INTEGRATION") != "1":
     )
 
 from fastapi.testclient import TestClient
+from supabase import create_client
 
 from app.api.dependencies import (
     get_email_verification_service,
@@ -28,7 +29,7 @@ from app.repositories.supabase_messaging import SupabaseMessagingRepository
 from app.repositories.messaging_errors import RepositoryRecordNotFoundError
 from app.services.email_verification import EmailVerificationService
 from app.services.voice_storage import PrivateVoiceStorage
-from app.services.attachment_storage import PrivateAttachmentStorage
+from app.services.attachment_storage import SupabaseAttachmentStorage
 from app.services.messaging import MessagingService
 from app.services.rate_limits import RateLimitService
 
@@ -616,9 +617,13 @@ def test_private_messaging_round_trip_and_membership_enforcement(tmp_path):
 
 
             # Exercise the real attachment upload and download API against
-            # Supabase, using an isolated private filesystem directory.
-            attachment_storage = PrivateAttachmentStorage(
-                tmp_path / "private-attachments"
+            # the isolated Supabase private Storage bucket.
+            attachment_storage_client = create_client(
+                settings.supabase_url,
+                settings.supabase_service_key.get_secret_value(),
+            )
+            attachment_storage = SupabaseAttachmentStorage(
+                attachment_storage_client
             )
             attachment_repository = SupabaseMessagingRepository(db)
             attachment_service = MessagingService(

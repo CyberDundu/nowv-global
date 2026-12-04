@@ -58,7 +58,8 @@ class Settings(BaseSettings):
     # Stable secret used to HMAC-hash rate-limit client identities.
     rate_limit_hmac_secret: SecretStr | None = Field(default=None, repr=False)
 
-    # Outbound email delivery (Namecheap Private Email SMTP).
+    # Outbound email delivery: Resend HTTPS API or SMTP fallback.
+    resend_api_key: SecretStr | None = Field(default=None, repr=False)
     smtp_host: str | None = None
     smtp_port: int = Field(default=465, ge=1, le=65535)
     smtp_username: str | None = None
@@ -66,6 +67,9 @@ class Settings(BaseSettings):
     email_from: str | None = None
     email_from_name: str = "NowV"
     frontend_url: str | None = None
+    # Serve the built React application from this FastAPI process.
+    serve_frontend: bool = False
+    frontend_dist_dir: str = "/app/frontend-dist"
 
     # Comma-separated NowV account IDs authorized to review marketplace sellers.
     marketplace_reviewer_ids: str = ""
@@ -90,13 +94,11 @@ class Settings(BaseSettings):
 
     @property
     def email_delivery_configured(self) -> bool:
-        return all((
-            self.smtp_host,
-            self.smtp_username,
-            self.smtp_password,
-            self.email_from,
-            self.frontend_url,
-        ))
+        common = bool(self.email_from and self.frontend_url)
+        smtp = bool(
+            self.smtp_host and self.smtp_username and self.smtp_password
+        )
+        return common and bool(self.resend_api_key or smtp)
 
     @property
     def supabase_configured(self) -> bool:
@@ -131,18 +133,27 @@ class Settings(BaseSettings):
             secret = self.rate_limit_hmac_secret.get_secret_value()
             if len(secret.encode("utf-8")) < 32:
                 raise ValueError("Rate-limit HMAC secret must be at least 32 bytes.")
-        email_settings = (
+        smtp_settings = (
+            self.smtp_host,
+            self.smtp_username,
+            self.smtp_password,
+        )
+        any_email_setting = any((
+            self.resend_api_key,
             self.smtp_host,
             self.smtp_username,
             self.smtp_password,
             self.email_from,
             self.frontend_url,
-        )
-        if any(value is not None and value != "" for value in email_settings):
-            if not self.email_delivery_configured:
-                raise ValueError(
-                    "Email delivery settings must be configured together."
-                )
+        ))
+        smtp_configured = all(smtp_settings)
+        if any_email_setting and not self.email_delivery_configured:
+            raise ValueError(
+                "Email delivery requires a sender, frontend URL, and "
+                "either a Resend API key or complete SMTP settings."
+            )
+        if any(value is not None for value in smtp_settings) and not smtp_configured:
+            raise ValueError("SMTP settings must be configured together.")
 
         if self.email_delivery_configured:
             parsed_frontend = urlsplit(self.frontend_url)
@@ -156,17 +167,19 @@ class Settings(BaseSettings):
                 or parsed_frontend.password is not None
             ):
                 raise ValueError("Frontend URL must be an HTTP(S) origin.")
-            if (
-                self.frontend_url.rstrip("/") not in self.trusted_origins
-            ):
+            if self.frontend_url.rstrip("/") not in self.trusted_origins:
                 raise ValueError(
                     "Frontend URL must also be listed in trusted origins."
                 )
-            if not self.smtp_host.strip() or "/" in self.smtp_host:
-                raise ValueError("SMTP host is invalid.")
-            if not self.smtp_username.strip() or not self.email_from.strip():
-                raise ValueError("SMTP username and sender address are required.")
-
+            if smtp_configured:
+                if not self.smtp_host.strip() or "/" in self.smtp_host:
+                    raise ValueError("SMTP host is invalid.")
+                if not self.smtp_username.strip() or not self.email_from.strip():
+                    raise ValueError(
+                        "SMTP username and sender address are required."
+                    )
+            if self.resend_api_key is not None and not self.resend_api_key.get_secret_value().strip():
+                raise ValueError("Resend API key cannot be empty.")
 
         if self.environment == "production":
             if self.rate_limit_hmac_secret is None:
@@ -265,6 +278,11 @@ class Settings(BaseSettings):
 
         if self.environment == "production" and not self.email_delivery_configured:
             raise ValueError("Production requires email delivery configuration.")
+
+        if self.environment == "production" and not self.supabase_configured:
+            raise ValueError(
+                "Production requires Supabase URL and service key."
+            )
 
         return self
 

@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID, uuid4
 
 
@@ -47,6 +48,19 @@ ZIP_SIGNATURE = b"PK\x03\x04"
 
 class AttachmentStorageError(RuntimeError):
     """Private attachment storage or validation failed."""
+
+class AttachmentStorage(Protocol):
+    def save(
+        self,
+        *,
+        conversation_id: str,
+        filename: str,
+        content: bytes,
+    ) -> tuple[str, dict]: ...
+
+    def read(self, storage_path: str) -> bytes: ...
+
+    def delete(self, storage_path: str) -> None: ...
 
 
 def _safe_filename(filename: str) -> str:
@@ -295,6 +309,86 @@ class PrivateAttachmentStorage:
             if parent.exists() and not any(parent.iterdir()):
                 parent.rmdir()
         except OSError as exc:
+            raise AttachmentStorageError(
+                "Attachment cleanup failed."
+            ) from exc
+
+
+class SupabaseAttachmentStorage:
+    """Private chat attachment storage backed by Supabase Storage."""
+
+    BUCKET = "nowv-message-attachments"
+
+    def __init__(self, storage_client) -> None:
+        self.storage_client = storage_client
+
+    @staticmethod
+    def _safe_path(storage_path: str) -> str:
+        return PrivateAttachmentStorage._safe_path(storage_path).as_posix()
+
+    def save(
+        self,
+        *,
+        conversation_id: str,
+        filename: str,
+        content: bytes,
+    ) -> tuple[str, dict]:
+        try:
+            conversation = str(UUID(conversation_id))
+        except (TypeError, ValueError):
+            raise AttachmentStorageError("Invalid conversation.") from None
+
+        info = validate_attachment(filename, content)
+        extension = Path(info["filename"]).suffix.lower()
+        relative = f"{conversation}/{uuid4()}{extension}"
+        path = self._safe_path(relative)
+
+        try:
+            bucket = self.storage_client.from_(self.BUCKET)
+            bucket.upload(
+                path,
+                content,
+                {
+                    "content-type": info["mime_type"],
+                    "cache-control": "0",
+                    "upsert": "false",
+                },
+            )
+        except Exception as exc:
+            raise AttachmentStorageError(
+                "Private attachment storage is unavailable."
+            ) from exc
+
+        return path, info
+
+    def read(self, storage_path: str) -> bytes:
+        path = self._safe_path(storage_path)
+
+        try:
+            bucket = self.storage_client.from_(self.BUCKET)
+            content = bucket.download(path)
+        except Exception as exc:
+            raise AttachmentStorageError(
+                "Attachment is unavailable."
+            ) from exc
+
+        if (
+            not isinstance(content, bytes)
+            or not 1 <= len(content) <= MAX_ATTACHMENT_BYTES
+        ):
+            raise AttachmentStorageError(
+                "Stored attachment has an invalid size."
+            )
+
+        return content
+
+    def delete(self, storage_path: str) -> None:
+        path = self._safe_path(storage_path)
+
+        try:
+            bucket = self.storage_client.from_(self.BUCKET)
+            bucket.remove([path])
+        except Exception as exc:
             raise AttachmentStorageError(
                 "Attachment cleanup failed."
             ) from exc

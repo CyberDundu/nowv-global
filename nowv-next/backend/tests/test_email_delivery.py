@@ -127,3 +127,62 @@ def test_missing_email_configuration_fails_without_smtp_connection():
             recipient="customer@example.com",
             token="test-token",
         )
+
+
+def test_verification_email_uses_resend_api_without_smtp(monkeypatch):
+    from unittest.mock import Mock
+
+    config = Settings(
+        _env_file=None,
+        resend_api_key="test-resend-secret",
+        email_from="info@nowvglobal.com",
+        email_from_name="NowV",
+        frontend_url="http://localhost:5173",
+    )
+    response = Mock()
+    response.raise_for_status.return_value = None
+    post = Mock(return_value=response)
+    monkeypatch.setattr("app.services.email_delivery.httpx.post", post)
+
+    EmailDeliveryService(config).send_verification_email(
+        recipient="customer@example.com",
+        token="abc&other=123",
+    )
+
+    args, kwargs = post.call_args
+    assert args == ("https://api.resend.com/emails",)
+    assert kwargs["headers"]["Authorization"] == "Bearer test-resend-secret"
+    assert kwargs["json"]["to"] == ["customer@example.com"]
+    assert "abc%26other%3D123" in kwargs["json"]["text"]
+    assert "abc%26other%3D123" in kwargs["json"]["html"]
+
+
+def test_resend_failure_returns_safe_delivery_error(monkeypatch):
+    import httpx
+    from unittest.mock import Mock
+
+    config = Settings(
+        _env_file=None,
+        resend_api_key="test-resend-secret",
+        email_from="info@nowvglobal.com",
+        frontend_url="http://localhost:5173",
+    )
+    request = httpx.Request("POST", "https://api.resend.com/emails")
+    response = httpx.Response(401, request=request)
+    post = Mock(side_effect=httpx.HTTPStatusError(
+        "Unauthorized: test-resend-secret",
+        request=request,
+        response=response,
+    ))
+    monkeypatch.setattr("app.services.email_delivery.httpx.post", post)
+
+    with pytest.raises(
+        EmailDeliveryError,
+        match="Unable to send the verification email",
+    ) as error:
+        EmailDeliveryService(config).send_verification_email(
+            recipient="customer@example.com",
+            token="test-token",
+        )
+
+    assert "test-resend-secret" not in str(error.value)

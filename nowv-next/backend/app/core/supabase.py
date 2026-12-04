@@ -15,11 +15,14 @@ def create_supabase_client(
         raise RuntimeError("Supabase configuration is incomplete.")
 
     service_key = config.supabase_service_key.get_secret_value()
+    headers = {"apikey": service_key}
+
+    # Supabase secret keys are not JWTs. Legacy service_role keys remain
+    # compatible with the existing Bearer authentication behavior.
+    if not service_key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {service_key}"
 
     return SyncPostgrestClient(
         base_url=f"{config.supabase_url.rstrip('/')}/rest/v1",
-        headers={
-            "apikey": service_key,
-            "Authorization": f"Bearer {service_key}",
-        },
+        headers=headers,
     )

@@ -133,6 +133,9 @@ class FakeSupabaseClient:
     def __init__(self):
         self.storage = FakeSupabaseStorageAPI()
 
+    def from_(self, name):
+        return self.storage.from_(name)
+
 
 def test_supabase_voice_storage_save_read_and_delete():
     from app.services.voice_storage import SUPABASE_VOICE_BUCKET

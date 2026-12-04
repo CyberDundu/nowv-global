@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
-import SellerVerification from './SellerVerification'
-import Marketplace, { type MarketplaceSeller } from './Marketplace'
-import LiveCallRoom, { type LiveKitAccessResponse } from './LiveCallRoom'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
+import type { MarketplaceSeller } from './Marketplace'
+import type { LiveKitAccessResponse } from './LiveCallRoom'
+const SellerVerification = lazy(() => import('./SellerVerification'))
+const Marketplace = lazy(() => import('./Marketplace'))
+const LiveCallRoom = lazy(() => import('./LiveCallRoom'))
 
 type CurrentUser = {
   username: string | null
@@ -205,6 +207,54 @@ type IncomingMessage = ChatMessage & {
 }
 
 type View = 'chats' | 'people' | 'profile' | 'shop' | 'marketplace'
+
+type PersistedWorkspaceState = {
+  view: View
+  conversationId: string | null
+  marketplaceProductId: string | null
+}
+
+const WORKSPACE_STATE_KEY = 'nowv:workspace:v1'
+
+function readPersistedWorkspaceState(): PersistedWorkspaceState | null {
+  try {
+    const raw = window.sessionStorage.getItem(WORKSPACE_STATE_KEY)
+    if (!raw) return null
+
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+
+    const value = parsed as Record<string, unknown>
+    const validViews: View[] = [
+      'chats',
+      'people',
+      'profile',
+      'shop',
+      'marketplace',
+    ]
+
+    if (
+      typeof value.view !== 'string' ||
+      !validViews.includes(value.view as View)
+    ) {
+      return null
+    }
+
+    return {
+      view: value.view as View,
+      conversationId:
+        typeof value.conversationId === 'string'
+          ? value.conversationId
+          : null,
+      marketplaceProductId:
+        typeof value.marketplaceProductId === 'string'
+          ? value.marketplaceProductId
+          : null,
+    }
+  } catch {
+    return null
+  }
+}
 
 type TimelineItem =
   | { kind: 'message'; timestamp: number; message: ChatMessage }
@@ -866,7 +916,19 @@ function MessagingWorkspace({
   workspaceMessage: string
   onUpdateCurrentUser: (user: CurrentUser) => void
 }) {
-  const [view, setView] = useState<View>('chats')
+  const [restoredWorkspaceState] = useState<PersistedWorkspaceState | null>(
+    () => readPersistedWorkspaceState(),
+  )
+  const [view, setView] = useState<View>(
+    restoredWorkspaceState?.view ?? 'chats',
+  )
+  const [marketplaceProductId, setMarketplaceProductId] = useState<string | null>(
+    restoredWorkspaceState?.marketplaceProductId ?? null,
+  )
+  const [workspaceStateReady, setWorkspaceStateReady] = useState(false)
+  const restoredConversationIdRef = useRef(
+    restoredWorkspaceState?.conversationId ?? null,
+  )
   const [conversations, setConversations] = useState<Conversation[]>([])
   const [selectedConversation, setSelectedConversation] =
     useState<Conversation | null>(null)
@@ -942,7 +1004,7 @@ function MessagingWorkspace({
   const incomingWatcherInFlightRef = useRef(false)
   const lastReadMessageIdRef = useRef<string | null>(null)
   const [searchError, setSearchError] = useState('')
-  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const messagesContainerRef = useRef<HTMLDivElement>(null)
   const shouldAutoScrollRef = useRef(true)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
@@ -979,6 +1041,30 @@ function MessagingWorkspace({
 
   const selectedConversationId =
     selectedConversation?.conversation_id ?? null
+
+  useEffect(() => {
+    if (!workspaceStateReady) return
+
+    try {
+      window.sessionStorage.setItem(
+        WORKSPACE_STATE_KEY,
+        JSON.stringify({
+          view,
+          conversationId: selectedConversation?.conversation_id ?? null,
+          marketplaceProductId:
+            view === 'marketplace' ? marketplaceProductId : null,
+        } satisfies PersistedWorkspaceState),
+      )
+    } catch {
+      // Workspace navigation remains usable if browser storage is unavailable.
+    }
+  }, [
+    workspaceStateReady,
+    view,
+    selectedConversation?.conversation_id,
+    marketplaceProductId,
+  ])
+
 
   const selectedOfferProduct =
     offerProducts.find((product) => product.product_id === offerProductId) ?? null
@@ -1368,7 +1454,17 @@ function MessagingWorkspace({
         if (!active) return
 
         setConversations(data.conversations)
-        setSelectedConversation(null)
+
+        const restoredConversationId = restoredConversationIdRef.current
+        const restoredConversation = restoredConversationId
+          ? data.conversations.find(
+              (item) => item.conversation_id === restoredConversationId,
+            ) ?? null
+          : null
+
+        setSelectedConversation(restoredConversation)
+        restoredConversationIdRef.current = null
+        setWorkspaceStateReady(true)
       } catch (err) {
         if (active) {
           setError(
@@ -1681,14 +1777,21 @@ function MessagingWorkspace({
     }
   }, [selectedConversationId])
 
-  // Follow new messages only while the reader is near the bottom.
+  // Start restored conversations at the latest message. After that,
+  // follow updates only while the reader remains near the bottom.
   useEffect(() => {
-    if (!shouldAutoScrollRef.current) return
-    messagesEndRef.current?.scrollIntoView({
-      behavior: 'smooth',
-      block: 'end',
-    })
-  }, [messages])
+    const container = messagesContainerRef.current
+    if (
+      !container ||
+      !selectedConversationId ||
+      messagesLoading ||
+      !shouldAutoScrollRef.current
+    ) {
+      return
+    }
+
+    container.scrollTop = container.scrollHeight
+  }, [messages, messagesLoading, selectedConversationId])
 
   // Fetch authenticated image/video previews without exposing storage paths.
   useEffect(() => {
@@ -1753,6 +1856,7 @@ function MessagingWorkspace({
       setSelectedConversation(data.conversation)
       setSearchQuery('')
       setSearchResults([])
+      setMarketplaceProductId(null)
       setView('chats')
       await refreshConversations()
       return data.conversation
@@ -2804,12 +2908,14 @@ function MessagingWorkspace({
               <p className="text-base font-bold tracking-tight text-[#171717]">
                 {activeCall.call_type === 'voice' ? 'Voice' : 'Video'} call accepted
               </p>
-              <LiveCallRoom
-                key={activeCall.call_id}
-                callId={activeCall.call_id}
-                callType={activeCall.call_type}
-                fetchAccess={fetchLiveKitAccess}
-              />
+              <Suspense fallback={<p className="mt-4 text-sm text-gray-500">Connecting call...</p>}>
+                <LiveCallRoom
+                  key={activeCall.call_id}
+                  callId={activeCall.call_id}
+                  callType={activeCall.call_type}
+                  fetchAccess={fetchLiveKitAccess}
+                />
+              </Suspense>
               <button
                 type="button"
                 disabled={callActionBusy}
@@ -2820,7 +2926,6 @@ function MessagingWorkspace({
               </button>
             </div>
           )}
-
           {callNotice && (
             <div
               role="status"
@@ -2845,7 +2950,10 @@ function MessagingWorkspace({
         <div className="mt-12 flex flex-col gap-3">
           <button
             type="button"
-            onClick={() => setView('chats')}
+            onClick={() => {
+              setMarketplaceProductId(null)
+              setView('chats')
+            }}
             aria-label="Chats"
             title="Chats"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
@@ -2858,7 +2966,10 @@ function MessagingWorkspace({
           </button>
           <button
             type="button"
-            onClick={() => setView('people')}
+            onClick={() => {
+              setMarketplaceProductId(null)
+              setView('people')
+            }}
             aria-label="Find people"
             title="Find people"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
@@ -2891,6 +3002,7 @@ function MessagingWorkspace({
             onClick={() => {
               setSelectedConversation(null)
               setSearchQuery('')
+              setMarketplaceProductId(null)
               setView('shop')
             }}
             aria-label="My Shop"
@@ -2905,7 +3017,10 @@ function MessagingWorkspace({
           </button>
           <button
             type="button"
-            onClick={() => setView('profile')}
+            onClick={() => {
+              setMarketplaceProductId(null)
+              setView('profile')
+            }}
             aria-label="Profile"
             title="Profile"
             className={`flex h-11 w-11 items-center justify-center rounded-xl text-xl transition ${
@@ -2982,6 +3097,7 @@ function MessagingWorkspace({
                 onClick={() => {
                   setSelectedConversation(null)
                   setSearchQuery('')
+                  setMarketplaceProductId(null)
                   setView('shop')
                 }}
                 className={`rounded-lg px-3 py-2 text-xs font-semibold transition ${
@@ -2995,6 +3111,7 @@ function MessagingWorkspace({
               <button
                 type="button"
                 onClick={() => {
+                  setMarketplaceProductId(null)
                   setView('people')
                   setSearchQuery('')
                 }}
@@ -3280,6 +3397,7 @@ function MessagingWorkspace({
                       setMessages([])
                       setConversationCalls([])
                       setSelectedConversation(conversation)
+                      setMarketplaceProductId(null)
                       setView('chats')
                     }}
                     className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${
@@ -3384,19 +3502,26 @@ function MessagingWorkspace({
         )}
 
         {view === 'marketplace' ? (
-          <Marketplace
-            creatingConversation={creatingConversation}
-            onBackToChats={() => {
-              setSelectedConversation(null)
-              setSearchQuery('')
-              setView('chats')
-            }}
-            onMessageSeller={(seller: MarketplaceSeller, productId: string) => {
-              void messageSellerWithProduct(seller, productId)
-            }}
-          />
+          <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-gray-500">Loading Marketplace...</div>}>
+            <Marketplace
+              creatingConversation={creatingConversation}
+              initialProductId={marketplaceProductId}
+              onProductSelectionChange={setMarketplaceProductId}
+              onBackToChats={() => {
+                setSelectedConversation(null)
+                setSearchQuery('')
+                setMarketplaceProductId(null)
+                setView('chats')
+              }}
+              onMessageSeller={(seller: MarketplaceSeller, productId: string) => {
+                void messageSellerWithProduct(seller, productId)
+              }}
+            />
+          </Suspense>
         ) : view === 'shop' ? (
-          <SellerVerification />
+          <Suspense fallback={<div className="flex flex-1 items-center justify-center text-sm text-gray-500">Loading Seller Verification...</div>}>
+            <SellerVerification />
+          </Suspense>
         ) : view === 'profile' ? (
           <div className="flex flex-1 items-center justify-center p-8 text-center">
             <div className="max-w-sm">
@@ -3556,6 +3681,7 @@ function MessagingWorkspace({
             </header>
 
             <div
+              ref={messagesContainerRef}
               className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-6 sm:px-8"
               onScroll={(event) => {
                 const element = event.currentTarget
@@ -4109,7 +4235,6 @@ function MessagingWorkspace({
                   )
                 })}
 
-                <div ref={messagesEndRef} />
               </div>
             </div>
 
@@ -4554,7 +4679,10 @@ function MessagingWorkspace({
               </p>
               <button
                 type="button"
-                onClick={() => setView('people')}
+                onClick={() => {
+                  setMarketplaceProductId(null)
+                  setView('people')
+                }}
                 className="mt-7 rounded-xl bg-[#075E46] px-6 py-3 text-sm font-semibold text-white transition hover:bg-[#064E3B]"
               >
                 Find people

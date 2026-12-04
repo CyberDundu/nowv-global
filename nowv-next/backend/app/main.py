@@ -1,7 +1,8 @@
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
@@ -115,3 +116,32 @@ app.include_router(messaging_router, prefix=settings.api_v1_prefix)
 app.include_router(calls_router, prefix=settings.api_v1_prefix)
 
 app.include_router(marketplace_router, prefix=settings.api_v1_prefix)
+
+
+if settings.serve_frontend:
+    frontend_dist = Path(settings.frontend_dist_dir).resolve()
+    frontend_index = frontend_dist / "index.html"
+
+    if not frontend_index.is_file():
+        raise RuntimeError(
+            "NOWV_SERVE_FRONTEND is enabled but frontend index.html "
+            "was not found in NOWV_FRONTEND_DIST_DIR."
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_frontend(full_path: str):
+        if full_path == "api" or full_path.startswith("api/"):
+            return JSONResponse(
+                status_code=404,
+                content={"detail": "Not found."},
+            )
+
+        requested_file = (frontend_dist / full_path).resolve()
+        try:
+            requested_file.relative_to(frontend_dist)
+        except ValueError:
+            return FileResponse(frontend_index)
+
+        if requested_file.is_file():
+            return FileResponse(requested_file)
+        return FileResponse(frontend_index)

@@ -4,6 +4,7 @@ import smtplib
 import ssl
 
 import certifi
+import httpx
 
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -89,6 +90,42 @@ class EmailDeliveryService:
 """,
             subtype="html",
         )
+
+        if self.config.resend_api_key is not None:
+            try:
+                response = httpx.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": (
+                            "Bearer "
+                            + self.config.resend_api_key.get_secret_value()
+                        ),
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": formataddr(
+                            (self.config.email_from_name, self.config.email_from)
+                        ),
+                        "to": [recipient],
+                        "subject": message["Subject"],
+                        "text": message.get_body(
+                            preferencelist=("plain",)
+                        ).get_content(),
+                        "html": message.get_body(
+                            preferencelist=("html",)
+                        ).get_content(),
+                    },
+                    timeout=15,
+                )
+                response.raise_for_status()
+                return
+            except httpx.HTTPError as exc:
+                raise EmailDeliveryError(
+                    "Unable to send the verification email."
+                ) from exc
+
+        if self.config.smtp_port not in {465, 587}:
+            raise EmailDeliveryError("SMTP port must be 465 or 587.")
 
         context = ssl.create_default_context(cafile=certifi.where())
 

@@ -14,6 +14,7 @@ from app.repositories.messaging_errors import (
 )
 from app.services.attachment_storage import (
     AttachmentStorageError,
+    AttachmentStorage,
     PrivateAttachmentStorage,
     validate_attachment,
 )
@@ -177,7 +178,7 @@ class MessagingService:
         repository: MessagingRepository,
         voice_storage: VoiceStorage | None = None,
         translation_service=None,
-        attachment_storage: PrivateAttachmentStorage | None = None,
+        attachment_storage: AttachmentStorage | None = None,
         speech_service=None,
         marketplace_product_service=None,
     ) -> None:

@@ -2,6 +2,7 @@ from datetime import timedelta
 from functools import lru_cache
 
 from fastapi import Depends, HTTPException, Request
+from storage3 import SyncStorageClient
 
 from app.core.config import settings
 from app.core.supabase import create_supabase_client
@@ -9,6 +10,27 @@ from app.repositories.supabase_auth import SupabaseAuthRepository
 from app.repositories.supabase_sessions import SupabaseSessionRepository
 from app.services.auth import AuthService
 from app.services.sessions import SessionService
+
+
+def _create_supabase_storage_client():
+    """Create a Storage client compatible with both Supabase key formats."""
+    if not settings.supabase_configured:
+        raise RuntimeError("Supabase Storage is not configured.")
+
+    service_key = settings.supabase_service_key.get_secret_value()
+
+    if service_key.startswith("sb_secret_"):
+        # New secret keys are not JWTs: send them as apikey only.
+        return SyncStorageClient(
+            url=f"{settings.supabase_url.rstrip('/')}/storage/v1",
+            headers={"apikey": service_key},
+        )
+
+    # Retain the legacy service_role JWT behavior for local environments.
+    from supabase import create_client
+
+    return create_client(settings.supabase_url, service_key)
+
 
 
 @lru_cache(maxsize=1)
@@ -24,14 +46,36 @@ def _create_product_image_storage():
     if not settings.supabase_configured:
         raise RuntimeError("Supabase product-image storage is not configured.")
 
-    from supabase import create_client
 
-    storage_client = create_client(
-        settings.supabase_url,
-        settings.supabase_service_key.get_secret_value(),
-    )
+    storage_client = _create_supabase_storage_client()
     return SupabaseProductImageStorage(storage_client)
 
+
+
+@lru_cache(maxsize=1)
+def _create_attachment_storage():
+    from app.services.attachment_storage import (
+        PrivateAttachmentStorage,
+        SupabaseAttachmentStorage,
+    )
+
+    if settings.environment != "production":
+        return PrivateAttachmentStorage()
+
+    if not settings.supabase_configured:
+        raise RuntimeError(
+            "Supabase attachment storage is not configured."
+        )
+
+
+    try:
+        storage_client = _create_supabase_storage_client()
+    except Exception as exc:
+        raise RuntimeError(
+            "Supabase attachment storage is unavailable."
+        ) from exc
+
+    return SupabaseAttachmentStorage(storage_client)
 
 
 @lru_cache(maxsize=1)
@@ -48,13 +92,9 @@ def _create_voice_storage():
     if not settings.supabase_configured:
         raise RuntimeError("Supabase voice storage is not configured.")
 
-    from supabase import create_client
 
     try:
-        storage_client = create_client(
-            settings.supabase_url,
-            settings.supabase_service_key.get_secret_value(),
-        )
+        storage_client = _create_supabase_storage_client()
     except Exception as exc:
         raise RuntimeError(
             "Supabase voice storage is unavailable."
@@ -151,6 +191,7 @@ def get_messaging_service():
         return MessagingService(
             repository,
             voice_storage=_create_voice_storage(),
+            attachment_storage=_create_attachment_storage(),
             translation_service=translator,
             speech_service=speech,
         )

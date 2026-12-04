@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: nowv-demo
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NOWV_ENVIRONMENT
+        value: production
+      - key: NOWV_DEBUG
+        value: "false"
+      - key: NOWV_SESSION_COOKIE_SECURE
+        value: "true"
+      - key: NOWV_SERVE_FRONTEND
+        value: "true"
+      - key: NOWV_FRONTEND_DIST_DIR
+        value: /app/frontend-dist
+      - key: NOWV_SUPABASE_URL
+        value: https://fjwunekybclnpcenewmf.supabase.co
+      - key: NOWV_SUPABASE_SERVICE_KEY
+        sync: false
+      - key: NOWV_RATE_LIMIT_HMAC_SECRET
+        sync: false
+      - key: NOWV_RESEND_API_KEY
+        sync: false
+      - key: NOWV_EMAIL_FROM
+        sync: false
+      - key: NOWV_EMAIL_FROM_NAME
+        value: NowV
+      - key: NOWV_FRONTEND_URL
+        sync: false
+      - key: NOWV_TRUSTED_ORIGINS
+        sync: false
+      - key: NOWV_LIVEKIT_URL
+        sync: false
+      - key: NOWV_LIVEKIT_API_KEY
+        sync: false
+      - key: NOWV_LIVEKIT_API_SECRET
+        sync: false
+      - key: NOWV_MARKETPLACE_REVIEWER_IDS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

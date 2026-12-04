@@ -41,6 +41,25 @@ def test_production_accepts_secure_cookie():
     assert config.supabase_configured is True
 
 
+def test_production_rejects_missing_supabase_configuration():
+    with pytest.raises(
+        ValidationError,
+        match="Production requires Supabase URL and service key",
+    ):
+        Settings(
+            _env_file=None,
+            environment="production",
+            session_cookie_secure=True,
+            rate_limit_hmac_secret="test-rate-limit-secret-32-bytes-minimum",
+            trusted_origins=["https://app.example.com"],
+            smtp_host="mail.privateemail.com",
+            smtp_username="info@nowvglobal.com",
+            smtp_password="test-only-smtp-secret",
+            email_from="info@nowvglobal.com",
+            frontend_url="https://app.example.com",
+        )
+
+
 def test_production_rejects_http_trusted_origins():
     with pytest.raises(
         ValidationError,
