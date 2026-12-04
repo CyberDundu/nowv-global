@@ -1,6 +1,7 @@
 services:
   - type: web
     name: nowv-demo
+    rootDir: nowv-next
     runtime: docker
     plan: free
     region: frankfurt
