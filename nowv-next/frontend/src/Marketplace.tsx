@@ -1134,19 +1134,17 @@ export default function Marketplace({
                     <div className="px-4 pb-4">
                       <button
                         type="button"
-                        onClick={() => void addToCart(product)}
-                        disabled={
-                          cartLoading ||
-                          product.availability_status === 'out_of_stock' ||
-                          cartBusyIds.has(product.product_id)
-                        }
-                        className="w-full rounded-xl border border-[#075E46] px-4 py-2.5 text-sm font-semibold text-[#075E46] transition hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-40"
+                        onClick={() => {
+                          if (product.seller) {
+                            onMessageSeller(product.seller, product.product_id)
+                          }
+                        }}
+                        disabled={!product.seller || creatingConversation}
+                        className="w-full rounded-xl bg-[#075E46] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#064E3B] disabled:cursor-not-allowed disabled:opacity-50"
                       >
-                        {cartBusyIds.has(product.product_id)
-                          ? 'Adding...'
-                          : product.availability_status === 'out_of_stock'
-                            ? 'Out of stock'
-                            : 'Add to cart'}
+                        {creatingConversation
+                          ? 'Opening chat...'
+                          : 'Message Seller & Share Product'}
                       </button>
                     </div>
                   </article>
