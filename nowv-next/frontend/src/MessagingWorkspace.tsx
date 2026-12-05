@@ -3442,19 +3442,35 @@ function MessagingWorkspace({
 
         <footer className="border-t border-gray-100 p-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#171717] text-xs font-bold text-white">
-              {initials(currentUser.display_name)}
-            </div>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs font-semibold">
-                {currentUser.display_name}
-              </p>
-              <p className="truncate text-[11px] text-gray-400">
-                {currentUser.username
-                  ? `@${currentUser.username}`
-                  : 'NowV member'}
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedConversation(null)
+                setMarketplaceProductId(null)
+                setSearchQuery('')
+                setView('profile')
+              }}
+              aria-label="Open profile settings"
+              title="Edit profile"
+              className="flex min-w-0 flex-1 items-center gap-3 rounded-xl p-1.5 text-left transition hover:bg-gray-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#075E46]"
+            >
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#171717] text-xs font-bold text-white">
+                {initials(currentUser.display_name)}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-semibold">
+                  {currentUser.display_name}
+                </span>
+                <span className="block truncate text-[11px] text-gray-400">
+                  {currentUser.username
+                    ? `@${currentUser.username}`
+                    : 'NowV member'}
+                </span>
+                <span className="mt-0.5 block text-[10px] font-semibold text-[#075E46] sm:hidden">
+                  Edit profile
+                </span>
+              </span>
+            </button>
             <button
               type="button"
               onClick={onLogout}
