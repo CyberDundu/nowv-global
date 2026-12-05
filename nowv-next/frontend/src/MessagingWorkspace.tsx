@@ -2844,7 +2844,7 @@ function MessagingWorkspace({
   const showingSearch = (view === 'chats' || view === 'people') && searchQuery.trim().replace(/^@/, '').length >= 2
 
   return (
-    <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] text-[#171717]">
+    <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-[#171717] sm:pb-0">
       {(incomingCalls.length > 0 || outgoingCall || activeCall || callNotice) && (
         <div className={`fixed right-4 top-4 z-50 flex ${activeCall ? "w-[min(94vw,760px)]" : "w-[min(92vw,400px)]"} flex-col gap-3`}>
           {incomingCalls.map((call) => (
@@ -4710,6 +4710,93 @@ function MessagingWorkspace({
           </div>
         )}
       </section>
+      {/* Mobile bottom navigation */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(4.25rem+env(safe-area-inset-bottom))] grid-cols-5 border-t border-white/10 bg-[#171717] px-1 pb-[env(safe-area-inset-bottom)] pt-1 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] sm:hidden"
+      >
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedConversation(null)
+            setMarketplaceProductId(null)
+            setView('chats')
+          }}
+          aria-label="Chats"
+          aria-current={view === 'chats' ? 'page' : undefined}
+          className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition ${
+            view === 'chats' ? 'bg-[#075E46] text-white' : 'text-white/65 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="text-lg leading-none" aria-hidden="true">▤</span>
+          <span>Chats</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedConversation(null)
+            setMarketplaceProductId(null)
+            setView('people')
+          }}
+          aria-label="People"
+          aria-current={view === 'people' ? 'page' : undefined}
+          className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition ${
+            view === 'people' ? 'bg-[#075E46] text-white' : 'text-white/65 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="text-lg leading-none" aria-hidden="true">♙</span>
+          <span>People</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedConversation(null)
+            setSearchQuery('')
+            setView('marketplace')
+          }}
+          aria-label="Marketplace"
+          aria-current={view === 'marketplace' ? 'page' : undefined}
+          className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition ${
+            view === 'marketplace' ? 'bg-[#075E46] text-white' : 'text-white/65 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="text-lg leading-none" aria-hidden="true">▦</span>
+          <span>Market</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedConversation(null)
+            setSearchQuery('')
+            setMarketplaceProductId(null)
+            setView('shop')
+          }}
+          aria-label="My Shop"
+          aria-current={view === 'shop' ? 'page' : undefined}
+          className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition ${
+            view === 'shop' ? 'bg-[#075E46] text-white' : 'text-white/65 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="text-lg leading-none" aria-hidden="true">◈</span>
+          <span>Shop</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSelectedConversation(null)
+            setMarketplaceProductId(null)
+            setView('profile')
+          }}
+          aria-label="Profile"
+          aria-current={view === 'profile' ? 'page' : undefined}
+          className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg text-[10px] font-semibold transition ${
+            view === 'profile' ? 'bg-[#075E46] text-white' : 'text-white/65 hover:bg-white/10 hover:text-white'
+          }`}
+        >
+          <span className="text-lg leading-none" aria-hidden="true">⚙</span>
+          <span>Profile</span>
+        </button>
+      </nav>
     </main>
   )
 }
