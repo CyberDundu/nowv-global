@@ -526,6 +526,58 @@ def delete_message(
     return {"message": result}
 
 
+@router.delete(
+    "/conversations/{conversation_id}/messages/{message_id}/me"
+)
+def hide_message_for_me(
+    conversation_id: str,
+    message_id: str,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        messaging.hide_message_for_me(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(status_code=404, detail="Message not found.") from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Message visibility is temporarily unavailable.",
+        ) from exc
+    return {"hidden": True}
+
+
+@router.delete("/conversations/{conversation_id}")
+def hide_conversation_for_me(
+    conversation_id: str,
+    _: None = Depends(require_trusted_origin),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        messaging.hide_conversation_for_me(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(status_code=404, detail="Conversation not found.") from None
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation visibility is temporarily unavailable.",
+        ) from exc
+    return {"hidden": True}
+
+
 @router.post(
     "/conversations/{conversation_id}/messages/{message_id}/reactions"
 )

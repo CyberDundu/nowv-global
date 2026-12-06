@@ -137,6 +137,12 @@ class MessagingRepository(Protocol):
     def delete_message(
         self, *, user_id: str, conversation_id: str, message_id: str
     ) -> dict: ...
+    def hide_message_for_me(
+        self, *, user_id: str, conversation_id: str, message_id: str
+    ) -> bool: ...
+    def hide_conversation_for_me(
+        self, *, user_id: str, conversation_id: str
+    ) -> bool: ...
     def add_message_reaction(
         self, *, user_id: str, conversation_id: str, message_id: str, emoji: str
     ) -> dict | None: ...
@@ -144,10 +150,12 @@ class MessagingRepository(Protocol):
         self, *, user_id: str, conversation_id: str, message_id: str, emoji: str
     ) -> bool: ...
     def list_messages(
-        self, *, conversation_id: str, offset: int = 0, limit: int = 50
+        self, *, user_id: str, conversation_id: str,
+        offset: int = 0, limit: int = 50
     ) -> list[dict]: ...
     def list_message_reply_previews(
-        self, *, conversation_id: str, message_ids: list[str]
+        self, *, user_id: str, conversation_id: str,
+        message_ids: list[str]
     ) -> list[dict]: ...
     def list_incoming_messages(
         self,
@@ -1407,6 +1415,63 @@ class MessagingService:
             "deleted_at": result["deleted_at"],
         }
 
+    def hide_message_for_me(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        message_id: str,
+    ) -> bool:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        normalized_message_id = self._normalize_message_id(message_id)
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+        try:
+            hidden = self.repository.hide_message_for_me(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                message_id=normalized_message_id,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid message visibility action.") from exc
+        if hidden is not True:
+            raise RuntimeError("Message visibility update was not confirmed.")
+        return True
+
+    def hide_conversation_for_me(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+    ) -> bool:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+        try:
+            hidden = self.repository.hide_conversation_for_me(
+                user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+            )
+        except RepositoryRecordNotFoundError as exc:
+            raise ConversationNotFoundError from exc
+        except RepositoryInvalidInputError as exc:
+            raise InvalidMessagingInputError("Invalid conversation visibility action.") from exc
+        if hidden is not True:
+            raise RuntimeError("Conversation visibility update was not confirmed.")
+        return True
+
     def add_message_reaction(
         self,
         *,
@@ -1496,6 +1561,7 @@ class MessagingService:
         # The repository returns newest first; return chronological order
         # for straightforward rendering in the conversation window.
         messages = self.repository.list_messages(
+            user_id=current_user_id,
             conversation_id=normalized_conversation_id,
             offset=offset,
             limit=limit,
@@ -1514,6 +1580,7 @@ class MessagingService:
             reply_sources = {
                 item["message_id"]: item
                 for item in self.repository.list_message_reply_previews(
+                    user_id=current_user_id,
                     conversation_id=normalized_conversation_id,
                     message_ids=reply_ids,
                 )

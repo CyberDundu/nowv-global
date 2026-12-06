@@ -218,7 +218,6 @@ class SupabaseMessagingRepository:
             .select("conversation_id,joined_at")
             .eq("user_id", user_id)
             .order("joined_at", desc=True)
-            .limit(limit)
             .execute(),
             description="conversation memberships",
         )
@@ -230,6 +229,26 @@ class SupabaseMessagingRepository:
                 raise RuntimeError("Invalid conversation membership.")
             conversation_ids.append(conversation_id)
 
+        if not conversation_ids:
+            return []
+
+        hidden_rows = self._rows(
+            self.client.rpc(
+                "nowv_get_hidden_conversation_ids",
+                {"p_user_id": user_id},
+            ).execute(),
+            description="hidden conversations",
+        )
+        hidden_ids = {
+            self._uuid(
+                item.get("conversation_id"),
+                description="hidden conversation ID",
+            )
+            for item in hidden_rows
+        }
+        conversation_ids = [
+            item for item in conversation_ids if item not in hidden_ids
+        ][:limit]
         if not conversation_ids:
             return []
 
@@ -480,6 +499,41 @@ class SupabaseMessagingRepository:
             "message": message,
             "previous_translated_text_audio_storage_path": previous_audio_path,
         }
+
+    def hide_message_for_me(
+        self, *, user_id: str, conversation_id: str, message_id: str
+    ) -> bool:
+        result = self._data(self._execute_action_rpc(
+            "nowv_hide_message_for_me",
+            {
+                "p_user_id": user_id,
+                "p_conversation_id": self._uuid(
+                    conversation_id, description="conversation ID"
+                ),
+                "p_message_id": self._uuid(
+                    message_id, description="message ID"
+                ),
+            },
+        ))
+        if type(result) is not bool:
+            raise RuntimeError("Invalid message visibility result.")
+        return result
+
+    def hide_conversation_for_me(
+        self, *, user_id: str, conversation_id: str
+    ) -> bool:
+        result = self._data(self._execute_action_rpc(
+            "nowv_hide_conversation_for_me",
+            {
+                "p_user_id": user_id,
+                "p_conversation_id": self._uuid(
+                    conversation_id, description="conversation ID"
+                ),
+            },
+        ))
+        if type(result) is not bool:
+            raise RuntimeError("Invalid conversation visibility result.")
+        return result
 
     def delete_message(
         self,
@@ -1367,40 +1421,56 @@ class SupabaseMessagingRepository:
     def list_messages(
         self,
         *,
+        user_id: str,
         conversation_id: str,
         offset: int = 0,
         limit: int = 50,
     ) -> list[dict]:
-        """Return newest messages first; callers reverse for display."""
-        return self._rows(
-            self.client.table(self.MESSAGES_TABLE)
-            .select(self.MESSAGE_FIELDS)
-            .eq("conversation_id", conversation_id)
-            .order("created_at", desc=True)
-            .order("message_id", desc=True)
-            .range(offset, offset + limit - 1)
-            .execute(),
+        """Return visible messages, paginated after database-side filtering."""
+        rows = self._rows(
+            self.client.rpc(
+                "nowv_list_visible_messages",
+                {
+                    "p_user_id": user_id,
+                    "p_conversation_id": self._uuid(
+                        conversation_id, description="conversation ID"
+                    ),
+                    "p_offset": offset,
+                    "p_limit": limit,
+                },
+            ).execute(),
             description="message history",
         )
+        allowed = set(self.MESSAGE_FIELDS.split(","))
+        return [
+            {key: value for key, value in row.items() if key in allowed}
+            for row in rows
+        ]
 
     def list_message_reply_previews(
-        self, *, conversation_id: str, message_ids: list[str]
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        message_ids: list[str],
     ) -> list[dict]:
-        """Fetch visible reply targets in one conversation-scoped query."""
+        """Fetch reply targets visible to this participant."""
         if not message_ids:
             return []
         normalized_ids = [
-            self._uuid(message_id, description="reply message ID")
-            for message_id in dict.fromkeys(message_ids)
+            self._uuid(item, description="reply message ID")
+            for item in dict.fromkeys(message_ids)
         ]
         return self._rows(
-            self.client.table(self.MESSAGES_TABLE)
-            .select(
-                "message_id,conversation_id,sender_id,body,message_type"
-            )
-            .eq("conversation_id", conversation_id)
-            .in_("message_id", normalized_ids)
-            .is_("deleted_at", "null")
-            .execute(),
+            self.client.rpc(
+                "nowv_list_visible_message_reply_previews",
+                {
+                    "p_user_id": user_id,
+                    "p_conversation_id": self._uuid(
+                        conversation_id, description="conversation ID"
+                    ),
+                    "p_message_ids": normalized_ids,
+                },
+            ).execute(),
             description="message reply previews",
         )

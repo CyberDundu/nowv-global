@@ -95,6 +95,16 @@ class FakeMessagingService:
         if self.message_action_error:
             raise self.message_action_error
         return self.delete_result
+    def hide_message_for_me(self, **kwargs):
+        self.message_action_calls.append({"action": "hide_message_for_me", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return True
+    def hide_conversation_for_me(self, **kwargs):
+        self.message_action_calls.append({"action": "hide_conversation_for_me", **kwargs})
+        if self.message_action_error:
+            raise self.message_action_error
+        return True
     def add_message_reaction(self, **kwargs):
         self.message_action_calls.append({"action": "add_reaction", **kwargs})
         if self.message_action_error:

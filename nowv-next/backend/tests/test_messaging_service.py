@@ -175,6 +175,23 @@ class FakeMessagingRepository:
             "previous_translated_text_audio_storage_path": None,
         }
 
+    def hide_message_for_me(self, *, user_id, conversation_id, message_id):
+        self.action_calls.append({
+            "action": "hide_message_for_me",
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+        })
+        return True
+
+    def hide_conversation_for_me(self, *, user_id, conversation_id):
+        self.action_calls.append({
+            "action": "hide_conversation_for_me",
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+        })
+        return True
+
     def delete_message(self, *, user_id, conversation_id, message_id):
         self.action_calls.append({
             "action": "delete", "user_id": user_id,
@@ -242,7 +259,7 @@ class FakeMessagingRepository:
         })
         return self.incoming_result
 
-    def list_messages(self, *, conversation_id, offset=0, limit=50):
+    def list_messages(self, *, user_id, conversation_id, offset=0, limit=50):
         self.history_calls.append({
             "conversation_id": conversation_id,
             "offset": offset,
@@ -250,7 +267,7 @@ class FakeMessagingRepository:
         })
         return self.messages[offset:offset + limit]
 
-    def list_message_reply_previews(self, *, conversation_id, message_ids):
+    def list_message_reply_previews(self, *, user_id, conversation_id, message_ids):
         self.reply_preview_calls = getattr(self, "reply_preview_calls", [])
         self.reply_preview_calls.append({
             "conversation_id": conversation_id,

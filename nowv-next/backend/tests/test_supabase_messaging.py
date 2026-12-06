@@ -249,6 +249,7 @@ def test_list_conversations_returns_other_participant_profile():
             "joined_at": "2026-11-25T01:00:00+00:00",
         }
     ]]
+    client.rpc_responses["nowv_get_hidden_conversation_ids"] = []
     client.rpc_responses["nowv_get_conversation_status"] = [
         {
             "conversation_id": CONVERSATION_ID,
@@ -282,10 +283,16 @@ def test_list_conversations_returns_other_participant_profile():
     assert result[0]["other_user"]["nowv_id"] == OTHER_USER_ID
     assert result[0]["unread_count"] == 2
     assert result[0]["other_user"]["is_online"] is True
-    assert client.rpc_calls == [(
-        "nowv_get_conversation_status",
-        {"p_user_id": USER_ID},
-    )]
+    assert client.rpc_calls == [
+        (
+            "nowv_get_hidden_conversation_ids",
+            {"p_user_id": USER_ID},
+        ),
+        (
+            "nowv_get_conversation_status",
+            {"p_user_id": USER_ID},
+        ),
+    ]
 
 
 def test_list_conversations_returns_empty_without_memberships():
@@ -484,76 +491,84 @@ def test_create_message_rejects_missing_database_confirmation():
 
 def test_list_messages_uses_descending_order_and_requested_page():
     repository, client = make_repository()
-    client.table_responses["nowv_messages"] = [[
-        {
-            "message_id": MESSAGE_ID,
-            "conversation_id": CONVERSATION_ID,
-            "sender_id": USER_ID,
-            "body": "Hello",
-            "created_at": "2026-11-25T01:00:00+00:00",
-        }
-    ]]
+    client.rpc_responses["nowv_list_visible_messages"] = [{
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Hello",
+        "created_at": "2026-11-25T01:00:00+00:00",
+        "private_test_field": "must not escape",
+    }]
 
     result = repository.list_messages(
+        user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         offset=20,
         limit=10,
     )
 
-    assert len(result) == 1
-    _, query = client.table_calls[0]
-    assert methods(query, "order") == [
-        ("order", ("created_at",), {"desc": True}),
-        ("order", ("message_id",), {"desc": True}),
-    ]
-    assert methods(query, "range")[0][1] == (20, 29)
-    assert methods(query, "is_") == []
-
-
+    assert result == [{
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "body": "Hello",
+        "created_at": "2026-11-25T01:00:00+00:00",
+    }]
+    assert client.rpc_calls == [(
+        "nowv_list_visible_messages",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_offset": 20,
+            "p_limit": 10,
+        },
+    )]
 
 def test_list_message_reply_previews_filters_conversation_and_deleted():
     repository, client = make_repository()
     original_id = "44444444-4444-4444-8444-444444444444"
-    client.table_responses["nowv_messages"] = [[{
+    client.rpc_responses[
+        "nowv_list_visible_message_reply_previews"
+    ] = [{
         "message_id": original_id,
         "conversation_id": CONVERSATION_ID,
         "sender_id": OTHER_USER_ID,
         "body": "Original message",
         "message_type": "text",
-    }]]
+    }]
 
     result = repository.list_message_reply_previews(
+        user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         message_ids=[original_id],
     )
 
-    assert result[0]["message_id"] == original_id
-    _, query = client.table_calls[0]
-    assert methods(query, "select") == [
-        ("select", (
-            "message_id,conversation_id,sender_id,body,message_type",
-        ), {}),
-    ]
-    assert methods(query, "eq") == [
-        ("eq", ("conversation_id", CONVERSATION_ID), {}),
-    ]
-    assert methods(query, "in_") == [
-        ("in_", ("message_id", [original_id]), {}),
-    ]
-    assert methods(query, "is_") == [
-        ("is_", ("deleted_at", "null"), {}),
-    ]
-
+    assert result == [{
+        "message_id": original_id,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": OTHER_USER_ID,
+        "body": "Original message",
+        "message_type": "text",
+    }]
+    assert client.rpc_calls == [(
+        "nowv_list_visible_message_reply_previews",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_message_ids": [original_id],
+        },
+    )]
 
 def test_list_message_reply_previews_skips_empty_id_list():
     repository, client = make_repository()
 
     assert repository.list_message_reply_previews(
+        user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         message_ids=[],
     ) == []
+    assert client.rpc_calls == []
     assert client.table_calls == []
-
 
 def test_get_text_message_excludes_soft_deleted_messages():
     repository, client = make_repository()

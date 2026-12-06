@@ -1986,7 +1986,9 @@ function MessagingWorkspace({
 
   async function deleteMessage(message: ChatMessage) {
     if (!selectedConversation) return
-    if (!window.confirm('Delete this message?')) return
+    if (!window.confirm(
+      'Delete this message for everyone? Both participants will see that the message was deleted.',
+    )) return
     try {
       const data = await apiRequest<{
         message: { message_id: string; deleted_at: string }
@@ -2012,6 +2014,56 @@ function MessagingWorkspace({
       setContextMenuMessageId(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete this message.')
+    }
+  }
+
+  async function deleteMessageForMe(message: ChatMessage) {
+    if (!selectedConversation) return
+    if (!window.confirm(
+      'Delete this message from your chat? The other participant will still see it.',
+    )) return
+    try {
+      await apiRequest(
+        `/api/v1/messaging/conversations/${selectedConversation.conversation_id}/messages/${message.message_id}/me`,
+        { method: 'DELETE' },
+      )
+      setMessages((current) =>
+        current.filter((item) => item.message_id !== message.message_id),
+      )
+      setContextMenuMessageId(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to hide this message.')
+    }
+  }
+
+  async function deleteConversationForMe(conversation: Conversation) {
+    if (!window.confirm(
+      'Delete this chat from your account? The other participant will keep the conversation.',
+    )) return
+    try {
+      await apiRequest(
+        `/api/v1/messaging/conversations/${conversation.conversation_id}`,
+        { method: 'DELETE' },
+      )
+      setConversations((current) =>
+        current.filter(
+          (item) => item.conversation_id !== conversation.conversation_id,
+        ),
+      )
+      if (selectedConversationId === conversation.conversation_id) {
+        setSelectedConversation(null)
+        setMessages([])
+        setConversationCalls([])
+        setMarketplaceProductId(null)
+        setReplyingTo(null)
+        setForwardingMessage(null)
+        setEditingMessageId(null)
+        setDraft('')
+        setContextMenuMessageId(null)
+        setView('chats')
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete this chat.')
     }
   }
 
@@ -3390,50 +3442,63 @@ function MessagingWorkspace({
                   conversation.conversation_id === selectedConversationId
 
                 return (
-                  <button
+                  <div
                     key={conversation.conversation_id}
-                    type="button"
-                    onClick={() => {
-                      setMessages([])
-                      setConversationCalls([])
-                      setSelectedConversation(conversation)
-                      setMarketplaceProductId(null)
-                      setView('chats')
-                    }}
-                    className={`flex w-full items-center gap-3 rounded-xl p-3 text-left transition ${
-                      selected
-                        ? 'bg-green-50'
-                        : 'hover:bg-gray-50'
-                    }`}
+                    className="flex items-center gap-1"
                   >
-                    <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#eaeae7] text-sm font-bold text-gray-700">
-                      {initials(conversation.other_user.display_name)}
-                      {conversation.other_user.is_online && (
-                        <span
-                          className="absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white bg-green-500"
-                          title="Online"
-                        />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMessages([])
+                        setConversationCalls([])
+                        setSelectedConversation(conversation)
+                        setMarketplaceProductId(null)
+                        setView('chats')
+                      }}
+                      className={`flex min-w-0 flex-1 items-center gap-3 rounded-xl p-3 text-left transition ${
+                        selected
+                          ? 'bg-green-50'
+                          : 'hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#eaeae7] text-sm font-bold text-gray-700">
+                        {initials(conversation.other_user.display_name)}
+                        {conversation.other_user.is_online && (
+                          <span
+                            className="absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 border-white bg-green-500"
+                            title="Online"
+                          />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-semibold text-gray-900">
+                          {conversation.other_user.display_name}
+                        </p>
+                        <p className="mt-1 truncate text-xs text-gray-400">
+                          {conversation.other_user.username
+                            ? `@${conversation.other_user.username}`
+                            : 'NowV member'}
+                        </p>
+                        {(conversation.unread_count ?? 0) > 0 && (
+                          <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#075E46] px-1.5 py-0.5 text-[10px] font-bold text-white">
+                            {conversation.unread_count}
+                          </span>
+                        )}
+                      </div>
+                      {selected && (
+                        <span className="h-2 w-2 rounded-full bg-[#075E46]" />
                       )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-gray-900">
-                        {conversation.other_user.display_name}
-                      </p>
-                      <p className="mt-1 truncate text-xs text-gray-400">
-                        {conversation.other_user.username
-                          ? `@${conversation.other_user.username}`
-                          : 'NowV member'}
-                      </p>
-                      {(conversation.unread_count ?? 0) > 0 && (
-                        <span className="mt-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#075E46] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                          {conversation.unread_count}
-                        </span>
-                      )}
-                    </div>
-                    {selected && (
-                      <span className="h-2 w-2 rounded-full bg-[#075E46]" />
-                    )}
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void deleteConversationForMe(conversation)}
+                      aria-label={`Delete chat with ${conversation.other_user.display_name}`}
+                      title="Delete chat"
+                      className="shrink-0 rounded-lg px-2 py-2 text-xs font-medium text-gray-400 transition hover:bg-red-50 hover:text-red-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                    >
+                      Delete
+                    </button>
+                  </div>
                 )
               })}
             </div>
@@ -4201,13 +4266,30 @@ function MessagingWorkspace({
                               </div>
                             )}
                             {!message.deleted_at && (
-                              <div className="flex gap-1 border-t border-gray-100 pt-1">
-                                <button type="button" role="menuitem" onClick={() => void changeMessageReaction(message, '👍', true)} className="flex-1 rounded-lg px-2 py-2 text-left hover:bg-gray-100">Remove 👍</button>
-                                {isMine && (
-                                  <button type="button" role="menuitem" onClick={() => void deleteMessage(message)} className="flex-1 rounded-lg px-2 py-2 text-left text-red-600 hover:bg-red-50">Delete</button>
-                                )}
+                              <div className="border-t border-gray-100 pt-1">
+                                <button type="button" role="menuitem" onClick={() => void changeMessageReaction(message, '👍', true)} className="w-full rounded-lg px-3 py-2 text-left hover:bg-gray-100">Remove 👍</button>
                               </div>
                             )}
+                            <div className="flex flex-col border-t border-gray-100 pt-1">
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => void deleteMessageForMe(message)}
+                                className="rounded-lg px-3 py-2 text-left text-red-600 hover:bg-red-50"
+                              >
+                                Delete for me
+                              </button>
+                              {isMine && !message.deleted_at && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => void deleteMessage(message)}
+                                  className="rounded-lg px-3 py-2 text-left text-red-600 hover:bg-red-50"
+                                >
+                                  Delete for everyone
+                                </button>
+                              )}
+                            </div>
                             <button type="button" onClick={() => setContextMenuMessageId(null)} className="rounded-lg px-3 py-2 text-left text-gray-400 hover:bg-gray-100">Close</button>
                           </div>
                         )}
