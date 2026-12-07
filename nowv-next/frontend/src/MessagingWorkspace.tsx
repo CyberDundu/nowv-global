@@ -2993,7 +2993,7 @@ function MessagingWorkspace({
   const showingSearch = (view === 'chats' || view === 'people') && searchQuery.trim().replace(/^@/, '').length >= 2
 
   return (
-    <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-[#171717] sm:pb-0">
+    <main className="flex h-dvh min-h-0 overflow-hidden bg-[#f7f7f5] pb-[calc(4.25rem+env(safe-area-inset-bottom))] text-[#171717] lg:pb-0">
       {(incomingCalls.length > 0 || outgoingCall || activeCall || callNotice) && (
         <div className={`fixed right-4 top-4 z-50 flex ${activeCall ? "w-[min(94vw,760px)]" : "w-[min(92vw,400px)]"} flex-col gap-3`}>
           {incomingCalls.map((call) => (
@@ -3094,7 +3094,7 @@ function MessagingWorkspace({
         </div>
       )}
       {/* Main navigation */}
-      <aside className="hidden w-[76px] shrink-0 flex-col items-center bg-[#171717] py-6 sm:flex">
+      <aside className="hidden w-[76px] shrink-0 flex-col items-center bg-[#171717] py-6 lg:flex">
         <NowVSymbol />
         <div className="mt-12 flex flex-col gap-3">
           <button
@@ -3195,8 +3195,18 @@ function MessagingWorkspace({
 
       {/* Conversation list and search */}
       <section
-        className={`w-full shrink-0 flex-col border-r border-gray-200 bg-white md:flex md:w-[340px] lg:w-[370px] ${
-          selectedConversation || view === 'marketplace' ? 'hidden' : 'flex'
+        className={`w-full shrink-0 flex-col border-r border-gray-200 bg-white ${
+          view === 'profile'
+            ? 'lg:flex lg:w-full lg:border-r-0'
+            : 'lg:flex lg:w-[340px] xl:w-[370px]'
+        } ${
+          view === 'profile'
+            ? 'flex'
+            : selectedConversation || view === 'marketplace'
+              ? 'hidden'
+              : view === 'shop'
+                ? 'hidden lg:flex'
+                : 'flex'
         }`}
       >
         <header className="border-b border-gray-100 px-5 pb-5 pt-6">
@@ -3213,7 +3223,7 @@ function MessagingWorkspace({
             <span className="h-2.5 w-2.5 rounded-full bg-[#269B58]" />
           </div>
 
-          <div className="mt-6 flex items-center justify-between">
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
             <h1 className="text-xl font-bold">
               {view === 'people'
                 ? 'Find people'
@@ -3225,7 +3235,7 @@ function MessagingWorkspace({
                       ? 'Marketplace'
                       : 'Messages'}
             </h1>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
@@ -3359,7 +3369,7 @@ function MessagingWorkspace({
               )}
             </div>
           ) : view === 'profile' ? (
-            <div className="p-5">
+            <div className="mx-auto w-full max-w-2xl p-4 sm:p-6">
               <div className="flex items-center gap-3 rounded-2xl bg-[#f7f7f5] p-4">
                 <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[#171717] font-bold text-white">
                   {initials(currentUser.display_name)}
@@ -3628,7 +3638,7 @@ function MessagingWorkspace({
                     ? `@${currentUser.username}`
                     : 'NowV member'}
                 </span>
-                <span className="mt-0.5 block text-[10px] font-semibold text-[#075E46] sm:hidden">
+                <span className="mt-0.5 block text-[10px] font-semibold text-[#075E46] lg:hidden">
                   Edit profile
                 </span>
               </span>
@@ -3637,7 +3647,7 @@ function MessagingWorkspace({
               type="button"
               onClick={onLogout}
               disabled={isSubmitting}
-              className="text-xs font-semibold text-gray-400 hover:text-[#075E46] disabled:opacity-50 sm:hidden"
+              className="text-xs font-semibold text-gray-400 hover:text-[#075E46] disabled:opacity-50 lg:hidden"
             >
               Sign out
             </button>
@@ -3648,9 +3658,11 @@ function MessagingWorkspace({
       {/* Active conversation */}
       <section
         className={`min-w-0 flex-1 flex-col ${
-          selectedConversation || view === 'marketplace' || view === 'shop' || view === 'profile'
-            ? 'flex'
-            : 'hidden md:flex'
+          view === 'profile'
+            ? 'hidden'
+            : selectedConversation || view === 'marketplace' || view === 'shop'
+              ? 'flex'
+              : 'hidden lg:flex'
         }`}
       >
         {workspaceMessage && (
@@ -3718,7 +3730,7 @@ function MessagingWorkspace({
                 type="button"
                 onClick={() => setSelectedConversation(null)}
                 aria-label="Back to conversations"
-                className="mr-1 rounded-lg px-2 py-2 text-lg text-gray-500 hover:bg-gray-100 md:hidden"
+                className="mr-1 rounded-lg px-2 py-2 text-lg text-gray-500 hover:bg-gray-100 lg:hidden"
               >
                 ‹
               </button>
@@ -4892,7 +4904,7 @@ function MessagingWorkspace({
       {/* Mobile bottom navigation */}
       <nav
         aria-label="Mobile navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(4.25rem+env(safe-area-inset-bottom))] grid-cols-5 border-t border-white/10 bg-[#171717] px-1 pb-[env(safe-area-inset-bottom)] pt-1 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] sm:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(4.25rem+env(safe-area-inset-bottom))] grid-cols-5 border-t border-white/10 bg-[#171717] px-1 pb-[env(safe-area-inset-bottom)] pt-1 shadow-[0_-8px_24px_rgba(0,0,0,0.16)] lg:hidden"
       >
         <button
           type="button"

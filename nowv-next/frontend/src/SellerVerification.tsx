@@ -114,7 +114,7 @@ function Field({
         value={value}
         placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
-        className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-sm outline-none transition focus:border-[#075E46] focus:ring-2 focus:ring-green-100"
+        className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-3 text-base outline-none transition focus:border-[#075E46] focus:ring-2 focus:ring-green-100 sm:text-sm"
       />
     </label>
   )
@@ -407,9 +407,9 @@ export default function SellerVerification() {
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[#f7f7f5] p-5 sm:p-8">
-      <div className="mx-auto max-w-3xl">
-        <div className="rounded-2xl border border-gray-200 bg-white p-6 sm:p-8">
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[#f7f7f5] p-3 sm:p-6 lg:p-8">
+      <div className="mx-auto w-full min-w-0 max-w-3xl">
+        <div className="rounded-2xl border border-gray-200 bg-white p-4 sm:p-6 lg:p-8">
           <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#075E46]">NowV Marketplace</p>
           <h2 className="mt-2 text-2xl font-bold tracking-tight text-gray-900">My Shop</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-gray-500">
@@ -472,7 +472,7 @@ export default function SellerVerification() {
                   </div>
                 </div>
 
-                <div className="grid gap-4 sm:grid-cols-2">
+                <div className="grid gap-4 md:grid-cols-2">
                   <Field label="Shop name" value={form.shop_name} onChange={(v) => update('shop_name', v)} required maxLength={120} />
                   <Field label="Legal name" value={form.legal_name} onChange={(v) => update('legal_name', v)} required maxLength={200} />
                   {form.seller_type === 'company' && (

@@ -681,7 +681,7 @@ export default function Marketplace({
             <button
               type="button"
               onClick={onBackToChats}
-              className="mb-4 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 md:hidden"
+              className="mb-4 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-50 lg:hidden"
             >
               ← Back to chats
             </button>
@@ -1072,7 +1072,7 @@ export default function Marketplace({
           </div>
         ) : (
           <>
-            <div className="mt-7 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="mt-7 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {visibleProducts.map((product) => {
                 const isFavorite = favoriteIds.has(product.product_id)
                 const isBusy = favoriteBusyIds.has(product.product_id)
