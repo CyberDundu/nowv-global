@@ -38,6 +38,12 @@ class FakeMessagingService:
             "message_type": "product",
         }
         self.history_calls = []
+        self.message_update_calls = []
+        self.message_update_error = None
+        self.message_update_result = {
+            "server_time": "2026-12-06T12:00:00+00:00",
+            "messages": [],
+        }
 
         self.create_error = None
         self.send_error = None
@@ -216,11 +222,22 @@ class FakeMessagingService:
             "body": kwargs["body"],
         }
 
+    def translate_text_message_after_save(self, **kwargs):
+        if not hasattr(self, "translation_calls"):
+            self.translation_calls = []
+        self.translation_calls.append(kwargs)
+
     def send_product_share_message(self, **kwargs):
         self.product_share_calls.append(kwargs)
         if self.product_share_error:
             raise self.product_share_error
         return self.product_share_result
+
+    def list_message_updates(self, **kwargs):
+        self.message_update_calls.append(kwargs)
+        if self.message_update_error:
+            raise self.message_update_error
+        return self.message_update_result
 
     def list_messages(self, **kwargs):
         self.history_calls.append(kwargs)
@@ -356,6 +373,13 @@ def test_send_message_uses_authenticated_sender(client):
 
     assert response.status_code == 201
     assert response.json()["message"]["sender_id"] == USER_ID
+    assert "translated_text" not in response.json()["message"]
+    assert service.translation_calls == [{
+        "message": response.json()["message"],
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": USER_ID,
+        "source_language": None,
+    }]
     assert service.send_calls == [{
         "current_user_id": USER_ID,
         "conversation_id": CONVERSATION_ID,
@@ -551,6 +575,37 @@ def test_list_messages_returns_not_found_for_non_member(client):
 
     assert response.status_code == 404
     assert service.history_calls
+
+
+def test_list_message_updates_uses_authenticated_user_and_cursor(client):
+    test_client, service = client
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/message-updates",
+        params={"since": "2026-12-06T11:59:00+00:00"},
+    )
+    assert response.status_code == 200
+    assert response.json() == service.message_update_result
+    assert service.message_update_calls[0]["current_user_id"] == USER_ID
+    assert service.message_update_calls[0]["conversation_id"] == CONVERSATION_ID
+
+
+def test_list_message_updates_returns_not_found_for_non_member(client):
+    test_client, service = client
+    service.message_update_error = ConversationNotFoundError()
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/message-updates",
+        params={"since": "2026-12-06T11:59:00+00:00"},
+    )
+    assert response.status_code == 404
+
+
+def test_list_message_updates_rejects_invalid_cursor(client):
+    test_client, _ = client
+    response = test_client.get(
+        f"/api/v1/messaging/conversations/{CONVERSATION_ID}/message-updates",
+        params={"since": "not-a-date"},
+    )
+    assert response.status_code == 422
 
 
 def test_list_incoming_messages_uses_authenticated_user_and_cursor(client):

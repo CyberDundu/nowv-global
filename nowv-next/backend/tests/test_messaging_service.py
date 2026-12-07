@@ -47,6 +47,11 @@ class FakeMessagingRepository:
         self.message_calls = []
         self.translation_calls = []
         self.history_calls = []
+        self.message_update_calls = []
+        self.message_updates_result = {
+            "server_time": "2026-12-06T12:00:00+00:00",
+            "messages": [],
+        }
         self.conversations = []
         self.messages = []
         self.reference_messages = {}
@@ -259,6 +264,14 @@ class FakeMessagingRepository:
         })
         return self.incoming_result
 
+    def list_message_updates(self, *, user_id, conversation_id, since):
+        self.message_update_calls.append({
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+            "since": since,
+        })
+        return self.message_updates_result
+
     def list_messages(self, *, user_id, conversation_id, offset=0, limit=50):
         self.history_calls.append({
             "conversation_id": conversation_id,
@@ -418,13 +431,18 @@ def test_send_message_translates_using_sender_and_recipient_preferences(setup):
         body="Hello there",
     )
 
-    assert translator.calls == [(
-        "Hello there", "Hausa", "Mandarin Chinese"
-    )]
     assert result["body"] == "Hello there"
-    assert result["translated_text"] == "Sannu"
-    assert result["source_language"] == "Hausa"
-    assert result["target_language"] == "Mandarin Chinese"
+    assert "translated_text" not in result
+    assert translator.calls == []
+    service.translate_text_message_after_save(
+        message=result,
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        source_language=None,
+    )
+    assert translator.calls == [
+        ("Hello there", "Hausa", "Mandarin Chinese")
+    ]
     assert repository.message_calls[0]["body"] == "Hello there"
     assert repository.translation_calls == [{
         "conversation_id": CONVERSATION_ID,
@@ -435,6 +453,7 @@ def test_send_message_translates_using_sender_and_recipient_preferences(setup):
     }]
 
 
+
 def test_send_message_respects_explicit_source_language(setup):
     _, repository = setup
     repository.users[USER_ID]["preferred_lang"] = "Hausa"
@@ -442,21 +461,30 @@ def test_send_message_respects_explicit_source_language(setup):
     translator = FakeTranslationService("Bonjour")
     service = MessagingService(repository, translation_service=translator)
 
-    service.send_message(
+    message = service.send_message(
         current_user_id=USER_ID,
         conversation_id=CONVERSATION_ID,
         body="Good morning",
         source_language="English",
     )
+    assert translator.calls == []
+    service.translate_text_message_after_save(
+        message=message,
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        source_language="English",
+    )
+    assert translator.calls == [
+        ("Good morning", "English", "French")
+    ]
 
-    assert translator.calls == [(
-        "Good morning", "English", "French"
-    )]
 
 
 def test_send_message_survives_translation_failure(setup):
     _, repository = setup
-    translator = FakeTranslationService(error=RuntimeError("provider unavailable"))
+    translator = FakeTranslationService(
+        error=RuntimeError("provider unavailable")
+    )
     service = MessagingService(repository, translation_service=translator)
 
     result = service.send_message(
@@ -467,8 +495,16 @@ def test_send_message_survives_translation_failure(setup):
 
     assert result["body"] == "Original message remains deliverable"
     assert result["message_id"] == "message-0001"
+    assert translator.calls == []
+    service.translate_text_message_after_save(
+        message=result,
+        conversation_id=CONVERSATION_ID,
+        sender_id=USER_ID,
+        source_language=None,
+    )
     assert len(repository.message_calls) == 1
     assert repository.translation_calls == []
+
 
 
 def test_send_message_trims_body_and_uses_current_session_identity(setup):
@@ -695,6 +731,64 @@ def test_list_messages_returns_chronological_order(setup):
         "offset": 0,
         "limit": 3,
     }]
+
+
+def test_list_message_updates_returns_visible_updates_and_forwards_cursor(setup):
+    from datetime import datetime, timezone
+
+    service, repository = setup
+    cursor = datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc)
+    repository.message_updates_result["messages"] = [{
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": OTHER_USER_ID,
+        "body": "Hello",
+        "translated_text": "Sannu",
+        "created_at": "2026-12-06T11:00:00+00:00",
+        "updated_at": "2026-12-06T11:59:30+00:00",
+    }]
+
+    result = service.list_message_updates(
+        current_user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        since=cursor,
+    )
+
+    assert result["server_time"] == "2026-12-06T12:00:00+00:00"
+    assert result["messages"][0]["translated_text"] == "Sannu"
+    assert repository.message_update_calls == [{
+        "user_id": USER_ID,
+        "conversation_id": CONVERSATION_ID,
+        "since": cursor,
+    }]
+
+
+def test_list_message_updates_rejects_non_member(setup):
+    from datetime import datetime, timezone
+
+    service, repository = setup
+    with pytest.raises(ConversationNotFoundError):
+        service.list_message_updates(
+            current_user_id="NOWV-ATTACKER001",
+            conversation_id=CONVERSATION_ID,
+            since=datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc),
+        )
+    assert repository.message_update_calls == []
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [None, "not-a-date", __import__("datetime").datetime(2026, 12, 6)],
+)
+def test_list_message_updates_rejects_invalid_cursor(setup, cursor):
+    service, repository = setup
+    with pytest.raises(InvalidMessagingInputError):
+        service.list_message_updates(
+            current_user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            since=cursor,
+        )
+    assert repository.message_update_calls == []
 
 
 def test_list_messages_includes_batch_loaded_reply_preview(setup):

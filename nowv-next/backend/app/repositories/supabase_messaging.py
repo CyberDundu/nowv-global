@@ -28,7 +28,7 @@ class SupabaseMessagingRepository:
         "created_at,updated_at"
     )
     MESSAGE_FIELDS = (
-        "message_id,conversation_id,sender_id,body,created_at,"
+        "message_id,conversation_id,sender_id,body,created_at,updated_at,"
         "message_type,shared_product_snapshot,audio_duration_ms,transcription,"
         "transcription_language,translated_text,source_language,"
         "target_language,translated_audio_available,translated_text_audio_available,"
@@ -1417,6 +1417,71 @@ class SupabaseMessagingRepository:
             "server_time": server_time,
             "messages": validated_messages,
         }
+
+    def list_message_updates(
+        self,
+        *,
+        user_id: str,
+        conversation_id: str,
+        since: datetime,
+    ) -> dict:
+        """Return visible messages changed since the supplied cursor."""
+        if not isinstance(user_id, str) or not user_id.strip():
+            raise ValueError("A valid user ID is required.")
+        if since.tzinfo is None or since.utcoffset() is None:
+            raise ValueError("The message update cursor must include a timezone.")
+
+        response = self.client.rpc(
+            "nowv_list_visible_message_updates",
+            {
+                "p_user_id": user_id,
+                "p_conversation_id": self._uuid(
+                    conversation_id,
+                    description="conversation ID",
+                ),
+                "p_since": since.isoformat(),
+            },
+        ).execute()
+        data = self._data(response)
+
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                "Supabase returned an invalid message updates result."
+            )
+
+        server_time = self._timestamp(
+            data.get("server_time"),
+            description="message updates server time",
+        )
+        rows = data.get("messages")
+        if not isinstance(rows, list) or any(
+            not isinstance(item, dict) for item in rows
+        ):
+            raise RuntimeError(
+                "Supabase returned an invalid message updates list."
+            )
+
+        allowed = set(self.MESSAGE_FIELDS.split(","))
+        messages = []
+        for row in rows:
+            self._uuid(row.get("message_id"), description="message ID")
+            self._uuid(
+                row.get("conversation_id"),
+                description="message conversation ID",
+            )
+            self._timestamp(
+                row.get("created_at"),
+                description="message creation time",
+            )
+            self._timestamp(
+                row.get("updated_at"),
+                description="message update time",
+            )
+            messages.append({
+                key: value for key, value in row.items() if key in allowed
+            })
+
+        return {"server_time": server_time, "messages": messages}
 
     def list_messages(
         self,

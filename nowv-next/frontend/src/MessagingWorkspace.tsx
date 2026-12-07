@@ -71,6 +71,7 @@ type ChatMessage = {
   sender_id: string
   body: string
   created_at: string
+  updated_at?: string
   edited_at?: string | null
   deleted_at?: string | null
   message_type?: 'text' | 'voice' | 'attachment' | 'product' | 'marketplace_offer'
@@ -1606,74 +1607,100 @@ function MessagingWorkspace({
     }
   }, [notificationsEnabled, notificationPermission])
 
-  // Load message history and periodically refresh the open conversation.
+  // Load history once, then fetch only messages changed since the last poll.
   useEffect(() => {
     if (!selectedConversationId) return
 
     shouldAutoScrollRef.current = true
     let active = true
     let firstLoad = true
+    let requestInFlight = false
+    let updateCursor = new Date().toISOString()
+    let newestServerMessage: ChatMessage | null = null
 
     async function loadMessages() {
-      if (firstLoad) setMessagesLoading(true)
+      if (!active || requestInFlight) return
+      requestInFlight = true
+      const isInitialLoad = firstLoad
+
+      if (isInitialLoad) setMessagesLoading(true)
 
       try {
-        const data = await apiRequest<{ messages: ChatMessage[] }>(
-          `/api/v1/messaging/conversations/${selectedConversationId}/messages`
-        )
+        if (isInitialLoad) {
+          const data = await apiRequest<{ messages: ChatMessage[] }>(
+            `/api/v1/messaging/conversations/${selectedConversationId}/messages`
+          )
+          if (!active) return
 
-        if (active) {
-          setMessages(() => {
-            const serverMessageIds = new Set(
-              data.messages.map((message) => message.message_id)
-            )
-            const localPendingMessages = Array.from(
-              pendingVoiceUploadsRef.current.values()
-            )
-              .filter((pending) => pending.conversationId === selectedConversationId)
-              .map((pending) => pending.message)
-              .filter((message) => !serverMessageIds.has(message.message_id))
+          const serverMessages = data.messages
+          const serverMessageIds = new Set(
+            serverMessages.map((message) => message.message_id)
+          )
 
-            const localPendingTextMessages = pendingTextMessagesFor(
-              selectedConversationId ?? '',
-              selectedConversation?.other_user.nowv_id ?? '',
-              data.messages,
-            )
+          const localPendingMessages = Array.from(
+            pendingVoiceUploadsRef.current.values()
+          )
+            .filter((pending) => pending.conversationId === selectedConversationId)
+            .map((pending) => pending.message)
+            .filter((message) => !serverMessageIds.has(message.message_id))
 
-            for (const message of data.messages) {
-              pendingProductShareMessagesRef.current.delete(message.message_id)
-            }
+          const localPendingTextMessages = pendingTextMessagesFor(
+            selectedConversationId ?? '',
+            selectedConversation?.other_user.nowv_id ?? '',
+            serverMessages,
+          )
 
-            const pendingProductMessages = Array.from(
-              pendingProductShareMessagesRef.current.values()
-            ).filter(
-              (message) =>
-                message.conversation_id === selectedConversationId &&
-                !serverMessageIds.has(message.message_id)
-            )
+          for (const message of serverMessages) {
+            pendingProductShareMessagesRef.current.delete(message.message_id)
+          }
 
-            return [
-              ...data.messages,
-              ...localPendingMessages,
-              ...localPendingTextMessages,
-              ...pendingProductMessages,
-            ]
-          })
+          const pendingProductMessages = Array.from(
+            pendingProductShareMessagesRef.current.values()
+          ).filter(
+            (message) =>
+              message.conversation_id === selectedConversationId &&
+              !serverMessageIds.has(message.message_id)
+          )
+
+          setMessages([
+            ...serverMessages,
+            ...localPendingMessages,
+            ...localPendingTextMessages,
+            ...pendingProductMessages,
+          ])
+
+          newestServerMessage = serverMessages.length
+            ? serverMessages[serverMessages.length - 1]
+            : null
+
+          const latestUpdateTime = serverMessages.reduce(
+            (latest, message) => {
+              const timestamp = Date.parse(
+                message.updated_at || message.created_at
+              )
+              return Number.isFinite(timestamp)
+                ? Math.max(latest, timestamp)
+                : latest
+            },
+            0
+          )
+          if (latestUpdateTime > 0) {
+            updateCursor = new Date(Math.max(0, latestUpdateTime - 2000)).toISOString()
+          }
+
           setError('')
 
-          const newestMessageId =
-            data.messages.length > 0
-              ? data.messages[data.messages.length - 1].message_id
-              : ''
-
+          const newestMessageId = newestServerMessage?.message_id ?? ''
           if (
-            firstLoad ||
-            lastReadMessageIdRef.current !== newestMessageId
+            lastReadMessageIdRef.current !== newestMessageId ||
+            isInitialLoad
           ) {
             await apiRequest<void>(
               `/api/v1/messaging/conversations/${selectedConversationId}/read`,
               { method: 'POST' }
             )
+            if (!active) return
+
             lastReadMessageIdRef.current = newestMessageId
             setConversations((current) =>
               current.map((item) =>
@@ -1688,23 +1715,95 @@ function MessagingWorkspace({
                 : current
             )
           }
+        } else {
+          const params = new URLSearchParams({ since: updateCursor })
+          const data = await apiRequest<{
+            server_time: string
+            messages: ChatMessage[]
+          }>(
+            `/api/v1/messaging/conversations/${selectedConversationId}/message-updates?${params.toString()}`
+          )
+          if (!active) return
+
+          const serverTime = Date.parse(data.server_time)
+          if (Number.isFinite(serverTime)) {
+            updateCursor = new Date(Math.max(0, serverTime - 2000)).toISOString()
+          }
+
+          if (data.messages.length > 0) {
+            for (const message of data.messages) {
+              pendingProductShareMessagesRef.current.delete(message.message_id)
+
+              if (
+                !newestServerMessage ||
+                Date.parse(message.created_at) >
+                  Date.parse(newestServerMessage.created_at) ||
+                (
+                  message.created_at === newestServerMessage.created_at &&
+                  message.message_id > newestServerMessage.message_id
+                )
+              ) {
+                newestServerMessage = message
+              }
+            }
+
+            setMessages((current) => {
+              const merged = new Map(
+                current.map((message) => [message.message_id, message])
+              )
+              for (const message of data.messages) {
+                merged.set(message.message_id, message)
+              }
+              return Array.from(merged.values()).sort((a, b) => {
+                const timeDifference =
+                  Date.parse(a.created_at) - Date.parse(b.created_at)
+                return timeDifference || a.message_id.localeCompare(b.message_id)
+              })
+            })
+
+            const newestMessageId = newestServerMessage?.message_id ?? ''
+            if (
+              newestMessageId &&
+              lastReadMessageIdRef.current !== newestMessageId
+            ) {
+              await apiRequest<void>(
+                `/api/v1/messaging/conversations/${selectedConversationId}/read`,
+                { method: 'POST' }
+              )
+              if (!active) return
+
+              lastReadMessageIdRef.current = newestMessageId
+              setConversations((current) =>
+                current.map((item) =>
+                  item.conversation_id === selectedConversationId
+                    ? { ...item, unread_count: 0 }
+                    : item
+                )
+              )
+              setSelectedConversation((current) =>
+                current?.conversation_id === selectedConversationId
+                  ? { ...current, unread_count: 0 }
+                  : current
+              )
+            }
+          }
         }
       } catch (err) {
-        if (active && firstLoad) {
+        if (active && isInitialLoad) {
           setError(
             err instanceof Error ? err.message : 'Unable to load messages.'
           )
         }
       } finally {
-        if (active && firstLoad) {
+        if (active && isInitialLoad) {
           setMessagesLoading(false)
           firstLoad = false
         }
+        requestInFlight = false
       }
 
-      // Load call history independently so a call-history failure never
-      // prevents the conversation messages from loading.
-      if (active) {
+      // Call history is loaded once per conversation, not on every message poll.
+      if (active && isInitialLoad) {
         try {
           const callData = await apiRequest<{ calls: CallRecord[] }>(
             `/api/v1/calls/conversations/${selectedConversationId}`
@@ -1723,7 +1822,6 @@ function MessagingWorkspace({
     }
 
     void loadMessages()
-
     const interval = window.setInterval(() => {
       void loadMessages()
     }, 5000)
@@ -1737,7 +1835,6 @@ function MessagingWorkspace({
     selectedConversation?.other_user.nowv_id,
     selectedConversation?.other_user.display_name,
   ])
-
   // Poll the other participant's typing status while this chat is open.
   useEffect(() => {
     if (!selectedConversationId) return

@@ -123,6 +123,7 @@ def list_incoming_messages(
 def send_message(
     conversation_id: str,
     payload: SendMessageRequest,
+    background_tasks: BackgroundTasks,
     _: None = Depends(require_trusted_origin),
     session=Depends(get_current_session),
     messaging: MessagingService = Depends(get_messaging_service),
@@ -150,6 +151,13 @@ def send_message(
         ) from None
 
 
+    background_tasks.add_task(
+        messaging.translate_text_message_after_save,
+        message=message,
+        conversation_id=conversation_id,
+        sender_id=session.user_id,
+        source_language=payload.source_language,
+    )
     return {"message": message}
 
 
@@ -665,6 +673,30 @@ def list_messages(
         ) from None
 
     return {"messages": messages}
+
+
+@router.get("/conversations/{conversation_id}/message-updates")
+def list_message_updates(
+    conversation_id: str,
+    since: datetime = Query(...),
+    session=Depends(get_current_session),
+    messaging: MessagingService = Depends(get_messaging_service),
+):
+    try:
+        result = messaging.list_message_updates(
+            current_user_id=session.user_id,
+            conversation_id=conversation_id,
+            since=since,
+        )
+    except InvalidMessagingInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ConversationNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        ) from None
+
+    return result
 
 
 @router.post("/presence", status_code=204)

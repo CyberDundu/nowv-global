@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import re
 
 from datetime import datetime
@@ -153,6 +154,9 @@ class MessagingRepository(Protocol):
         self, *, user_id: str, conversation_id: str,
         offset: int = 0, limit: int = 50
     ) -> list[dict]: ...
+    def list_message_updates(
+        self, *, user_id: str, conversation_id: str, since: datetime
+    ) -> dict: ...
     def list_message_reply_previews(
         self, *, user_id: str, conversation_id: str,
         message_ids: list[str]
@@ -351,12 +355,14 @@ class MessagingService:
         """Translate a delivered message without blocking its delivery."""
         if self.translation_service is None:
             return message
-
+        message_id = message.get("message_id")
         try:
+            lookup_started = time.perf_counter()
+            logger.warning("Text translation: conversation lookup started (message_id=%s)", message_id)
             conversation = self.repository.get_conversation(conversation_id)
+            logger.warning("Text translation: conversation lookup finished (found=%s, message_id=%s)", isinstance(conversation, dict), message_id)
             if not isinstance(conversation, dict):
                 return message
-
             low = conversation.get("direct_user_low")
             high = conversation.get("direct_user_high")
             if sender_id == low:
@@ -365,33 +371,80 @@ class MessagingService:
                 recipient_id = low
             else:
                 return message
-
+            logger.warning("Text translation: sender profile lookup started (message_id=%s)", message_id)
             sender = self.repository.get_user_profile(sender_id)
+            logger.warning("Text translation: sender profile lookup finished (found=%s, message_id=%s)", isinstance(sender, dict), message_id)
+            logger.warning("Text translation: recipient profile lookup started (message_id=%s)", message_id)
             recipient = self.repository.get_user_profile(recipient_id)
+            logger.warning("Text translation: recipient profile lookup finished (found=%s, message_id=%s)", isinstance(recipient, dict), message_id)
             if not isinstance(sender, dict) or not isinstance(recipient, dict):
                 return message
-
+            logger.info(
+                "Text translation database lookups completed in %.1f ms "
+                "(message_id=%s)",
+                (time.perf_counter() - lookup_started) * 1000,
+                message_id,
+            )
             source = source_language or sender.get("preferred_lang")
             target = recipient.get("preferred_lang")
             if not isinstance(source, str) or not isinstance(target, str):
                 return message
 
-            translated = self.translation_service.translate_text(
-                message["body"], source, target
-            )
+            provider_started = time.perf_counter()
+            try:
+                translated = self.translation_service.translate_text(
+                    message["body"], source, target
+                )
+            finally:
+                logger.info(
+                    "Text translation provider call completed in %.1f ms "
+                    "(message_id=%s)",
+                    (time.perf_counter() - provider_started) * 1000,
+                    message_id,
+                )
             if not isinstance(translated, str) or not translated.strip():
                 return message
 
-            return self.repository.update_message_translation(
-                conversation_id=conversation_id,
-                message_id=message["message_id"],
-                translated_text=translated.strip(),
-                source_language=source,
-                target_language=target,
-            )
+            persistence_started = time.perf_counter()
+            try:
+                translated_message = self.repository.update_message_translation(
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                    translated_text=translated.strip(),
+                    source_language=source,
+                    target_language=target,
+                )
+            finally:
+                logger.info(
+                    "Text translation persistence completed in %.1f ms "
+                    "(message_id=%s)",
+                    (time.perf_counter() - persistence_started) * 1000,
+                    message_id,
+                )
+            return translated_message
         except Exception:
             logger.exception("Message translation failed after delivery.")
             return message
+
+    def translate_text_message_after_save(
+        self,
+        *,
+        message: dict,
+        conversation_id: str,
+        sender_id: str,
+        source_language: str | None,
+    ) -> dict:
+        """Translate a persisted text message after its send response."""
+        logger.warning(
+            "Text translation background task started (message_id=%s)",
+            message.get("message_id"),
+        )
+        return self._translate_text_after_save(
+            message=message,
+            conversation_id=conversation_id,
+            sender_id=sender_id,
+            source_language=source_language,
+        )
 
     @staticmethod
     def _normalize_product_id(product_id: str) -> str:
@@ -678,13 +731,7 @@ class MessagingService:
         }
         if normalized_forward_id is not None:
             create_kwargs["forwarded_from_message_id"] = normalized_forward_id
-        message = self.repository.create_message(**create_kwargs)
-        return self._translate_text_after_save(
-            message=message,
-            conversation_id=normalized_conversation_id,
-            sender_id=current_user_id,
-            source_language=source_language,
-        )
+        return self.repository.create_message(**create_kwargs)
 
     def _translate_attachment_after_save(
         self,
@@ -1558,15 +1605,28 @@ class MessagingService:
         ):
             raise ConversationNotFoundError
 
-        # The repository returns newest first; return chronological order
-        # for straightforward rendering in the conversation window.
         messages = self.repository.list_messages(
             user_id=current_user_id,
             conversation_id=normalized_conversation_id,
             offset=offset,
             limit=limit,
         )
+        # The repository returns newest first; serialize in chronological order.
+        return self._serialize_visible_messages(
+            current_user_id=current_user_id,
+            conversation_id=normalized_conversation_id,
+            messages=messages,
+            newest_first=True,
+        )
 
+    def _serialize_visible_messages(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        messages: list[dict],
+        newest_first: bool,
+    ) -> list[dict]:
         reply_ids = list(dict.fromkeys(
             message["reply_to_message_id"]
             for message in messages
@@ -1581,17 +1641,16 @@ class MessagingService:
                 item["message_id"]: item
                 for item in self.repository.list_message_reply_previews(
                     user_id=current_user_id,
-                    conversation_id=normalized_conversation_id,
+                    conversation_id=conversation_id,
                     message_ids=reply_ids,
                 )
             }
 
-        chronological = []
-        for message in reversed(messages):
+        ordered = reversed(messages) if newest_first else messages
+        serialized = []
+        for message in ordered:
             if message.get("deleted_at") is not None:
-                # Keep the timeline entry, but do not disclose deleted content,
-                # translations, transcripts, or attachment metadata.
-                chronological.append({
+                serialized.append({
                     "message_id": message.get("message_id"),
                     "conversation_id": message.get("conversation_id"),
                     "sender_id": message.get("sender_id"),
@@ -1615,8 +1674,48 @@ class MessagingService:
                             "body": original.get("body"),
                             "message_type": original["message_type"],
                         }
-                chronological.append(result)
-        return chronological
+                serialized.append(result)
+        return serialized
+
+    def list_message_updates(
+        self,
+        *,
+        current_user_id: str,
+        conversation_id: str,
+        since: datetime,
+    ) -> dict:
+        normalized_conversation_id = self._normalize_conversation_id(
+            conversation_id
+        )
+        if (
+            not isinstance(since, datetime)
+            or since.tzinfo is None
+            or since.utcoffset() is None
+        ):
+            raise InvalidMessagingInputError(
+                "Invalid message update cursor."
+            )
+
+        if not self.repository.is_conversation_member(
+            conversation_id=normalized_conversation_id,
+            user_id=current_user_id,
+        ):
+            raise ConversationNotFoundError
+
+        result = self.repository.list_message_updates(
+            user_id=current_user_id,
+            conversation_id=normalized_conversation_id,
+            since=since,
+        )
+        return {
+            "server_time": result["server_time"],
+            "messages": self._serialize_visible_messages(
+                current_user_id=current_user_id,
+                conversation_id=normalized_conversation_id,
+                messages=result["messages"],
+                newest_first=False,
+            ),
+        }
 
     def list_incoming_messages(
         self,

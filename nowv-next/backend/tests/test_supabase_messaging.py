@@ -735,6 +735,92 @@ def test_is_peer_typing_rejects_invalid_rpc_result():
         )
 
 
+def test_list_message_updates_calls_rpc_and_validates_messages():
+    from datetime import datetime, timezone
+
+    repository, client = make_repository()
+    created_at = "2026-12-06T11:00:00+00:00"
+    updated_at = "2026-12-06T11:59:30+00:00"
+    client.rpc_responses["nowv_list_visible_message_updates"] = {
+        "server_time": "2026-12-06T12:00:00+00:00",
+        "messages": [{
+            "message_id": MESSAGE_ID,
+            "conversation_id": CONVERSATION_ID,
+            "sender_id": OTHER_USER_ID,
+            "body": "Hello",
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "translated_text": "Sannu",
+            "private_internal_field": "must not escape",
+        }],
+    }
+
+    cursor = datetime(2026, 12, 6, 11, 59, tzinfo=timezone.utc)
+    result = repository.list_message_updates(
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        since=cursor,
+    )
+
+    assert result["server_time"] == "2026-12-06T12:00:00+00:00"
+    assert result["messages"] == [{
+        "message_id": MESSAGE_ID,
+        "conversation_id": CONVERSATION_ID,
+        "sender_id": OTHER_USER_ID,
+        "body": "Hello",
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "translated_text": "Sannu",
+    }]
+    assert client.rpc_calls == [(
+        "nowv_list_visible_message_updates",
+        {
+            "p_user_id": USER_ID,
+            "p_conversation_id": CONVERSATION_ID,
+            "p_since": cursor.isoformat(),
+        },
+    )]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        [],
+        {},
+        {"server_time": "invalid", "messages": []},
+        {"server_time": "2026-12-06T12:00:00", "messages": []},
+        {"server_time": "2026-12-06T12:00:00+00:00", "messages": None},
+        {
+            "server_time": "2026-12-06T12:00:00+00:00",
+            "messages": [{"message_id": "invalid"}],
+        },
+        {
+            "server_time": "2026-12-06T12:00:00+00:00",
+            "messages": [{
+                "message_id": MESSAGE_ID,
+                "conversation_id": CONVERSATION_ID,
+                "created_at": "2026-12-06T11:00:00+00:00",
+                "updated_at": "invalid",
+            }],
+        },
+    ],
+)
+def test_list_message_updates_rejects_malformed_rpc_response(response):
+    repository, client = make_repository()
+    client.rpc_responses["nowv_list_visible_message_updates"] = response
+
+    with pytest.raises(RuntimeError):
+        repository.list_message_updates(
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            since=__import__("datetime").datetime(
+                2026, 12, 6, 11, 59,
+                tzinfo=__import__("datetime").timezone.utc,
+            ),
+        )
+
+
 def test_list_incoming_messages_establishes_initial_baseline():
     repository, client = make_repository()
     client.rpc_responses["nowv_get_incoming_messages"] = {

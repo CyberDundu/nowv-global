@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import time
 from typing import Any
 
 import httpx
@@ -41,6 +43,9 @@ SUPPORTED_VIDEO_TYPES = {
 }
 MAX_TEXT_LENGTH = 4000
 MAX_TRANSCRIPTION_LENGTH = 20000
+
+
+logger = logging.getLogger(__name__)
 
 
 class GeminiServiceError(RuntimeError):
@@ -93,6 +98,8 @@ class GeminiTranslationService:
                     "application/json"
                 )
 
+            request_started = time.perf_counter()
+            logger.warning("Gemini request started (model=%s)", model)
             try:
                 with self.client_factory(
                     timeout=self.timeout_seconds,
@@ -106,6 +113,12 @@ class GeminiTranslationService:
                         },
                         json=payload,
                     )
+                logger.warning(
+                    "Gemini HTTP response received (model=%s, status=%s, elapsed_ms=%.1f)",
+                    model,
+                    response.status_code,
+                    (time.perf_counter() - request_started) * 1000,
+                )
 
                 if response.status_code in {401, 403}:
                     raise GeminiServiceError(
@@ -167,7 +180,13 @@ class GeminiTranslationService:
 
             except GeminiServiceError:
                 raise
-            except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+                logger.warning(
+                    "Gemini request failed (model=%s, error_type=%s, elapsed_ms=%.1f)",
+                    model,
+                    type(exc).__name__,
+                    (time.perf_counter() - request_started) * 1000,
+                )
                 last_error = "Gemini request or response could not be processed."
 
         raise GeminiServiceError(last_error)
