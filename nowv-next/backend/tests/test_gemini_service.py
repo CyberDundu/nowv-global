@@ -196,6 +196,51 @@ def test_audio_request_encodes_private_audio_and_requests_json():
     assert "China must remain China, never Sin" in parts[1]["text"]
 
 
+def test_audio_retries_once_after_both_models_return_503(monkeypatch):
+    service, calls = make_service([
+        response(status=503, payload={}),
+        response(status=503, payload={}),
+        response(payload=candidate(
+            '{"transcription":"Hello","translation":"Bonjour"}'
+        )),
+    ])
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.services.gemini_service.time.sleep",
+        sleep_calls.append,
+    )
+
+    result = service.transcribe_and_translate(
+        b"audio", "audio/webm", "English", "French"
+    )
+
+    assert result == ("Hello", "Bonjour")
+    assert len(calls["requests"]) == 3
+    assert sleep_calls == [1.0]
+
+
+def test_audio_503_retry_is_limited_to_one_retry(monkeypatch):
+    service, calls = make_service([
+        response(status=503, payload={}),
+        response(status=503, payload={}),
+        response(status=503, payload={}),
+        response(status=503, payload={}),
+    ])
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.services.gemini_service.time.sleep",
+        sleep_calls.append,
+    )
+
+    with pytest.raises(GeminiServiceError, match="HTTP 503"):
+        service.transcribe_and_translate(
+            b"audio", "audio/webm", "English", "French"
+        )
+
+    assert len(calls["requests"]) == 4
+    assert sleep_calls == [1.0]
+
+
 def test_audio_rejects_invalid_provider_json():
     service, _ = make_service([
         response(payload=candidate("not-json")),

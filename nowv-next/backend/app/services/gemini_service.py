@@ -270,7 +270,17 @@ class GeminiTranslationService:
             {"text": prompt},
         ]
 
-        raw = self._generate(contents, json_response=True)
+        try:
+            raw = self._generate(contents, json_response=True)
+        except GeminiServiceError as exc:
+            if "HTTP 503." not in str(exc):
+                raise
+
+            logger.warning(
+                "Gemini voice request received HTTP 503; retrying both models once."
+            )
+            time.sleep(1.0)
+            raw = self._generate(contents, json_response=True)
 
         try:
             result = json.loads(raw)
