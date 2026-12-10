@@ -52,6 +52,10 @@ class GeminiServiceError(RuntimeError):
     """Raised when Gemini cannot produce a valid translation."""
 
 
+class GeminiTimeoutError(GeminiServiceError):
+    """Raised when Gemini requests time out after model fallback."""
+
+
 class GeminiTranslationService:
     """Server-side NowV translation and speech interpretation using Gemini."""
 
@@ -187,8 +191,17 @@ class GeminiTranslationService:
                     type(exc).__name__,
                     (time.perf_counter() - request_started) * 1000,
                 )
-                last_error = "Gemini request or response could not be processed."
+                if isinstance(exc, httpx.TimeoutException):
+                    last_error = (
+                        f"Gemini request timed out ({type(exc).__name__})."
+                    )
+                else:
+                    last_error = (
+                        "Gemini request or response could not be processed."
+                    )
 
+        if last_error.startswith("Gemini request timed out ("):
+            raise GeminiTimeoutError(last_error)
         raise GeminiServiceError(last_error)
 
     @staticmethod
@@ -273,11 +286,16 @@ class GeminiTranslationService:
         try:
             raw = self._generate(contents, json_response=True)
         except GeminiServiceError as exc:
-            if "HTTP 503." not in str(exc):
+            if (
+                "HTTP 503." not in str(exc)
+                and not isinstance(exc, GeminiTimeoutError)
+            ):
                 raise
 
             logger.warning(
-                "Gemini voice request received HTTP 503; retrying both models once."
+                "Gemini voice request failed transiently; "
+                "retrying both models once (error_type=%s).",
+                type(exc).__name__,
             )
             time.sleep(1.0)
             raw = self._generate(contents, json_response=True)

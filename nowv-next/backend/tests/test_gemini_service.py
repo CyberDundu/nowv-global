@@ -1,11 +1,13 @@
 import base64
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.services.gemini_service import (
     GeminiServiceError,
+    GeminiTimeoutError,
     GeminiTranslationService,
     LANGUAGES,
 )
@@ -239,6 +241,77 @@ def test_audio_503_retry_is_limited_to_one_retry(monkeypatch):
 
     assert len(calls["requests"]) == 4
     assert sleep_calls == [1.0]
+
+
+def test_audio_retries_once_after_fallback_times_out(monkeypatch):
+    service, calls = make_service([
+        response(status=503, payload={}),
+        httpx.ReadTimeout("provider timed out"),
+        response(payload=candidate(
+            '{"transcription":"Hello","translation":"Bonjour"}'
+        )),
+    ])
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.services.gemini_service.time.sleep",
+        sleep_calls.append,
+    )
+
+    result = service.transcribe_and_translate(
+        b"audio", "audio/webm", "English", "French"
+    )
+
+    assert result == ("Hello", "Bonjour")
+    assert len(calls["requests"]) == 3
+    assert sleep_calls == [1.0]
+
+
+def test_audio_timeout_retry_is_limited_to_one_retry(monkeypatch):
+    service, calls = make_service([
+        response(status=503, payload={}),
+        httpx.ReadTimeout("first provider timeout"),
+        response(status=503, payload={}),
+        httpx.ReadTimeout("second provider timeout"),
+    ])
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.services.gemini_service.time.sleep",
+        sleep_calls.append,
+    )
+
+    with pytest.raises(GeminiTimeoutError, match="ReadTimeout"):
+        service.transcribe_and_translate(
+            b"audio", "audio/webm", "English", "French"
+        )
+
+    assert len(calls["requests"]) == 4
+    assert sleep_calls == [1.0]
+
+
+def test_text_translation_does_not_retry_timeouts():
+    service, calls = make_service([
+        httpx.ReadTimeout("primary timeout"),
+        httpx.ReadTimeout("fallback timeout"),
+    ])
+
+    with pytest.raises(GeminiTimeoutError):
+        service.translate_text("Hello", "English", "French")
+
+    assert len(calls["requests"]) == 2
+
+
+def test_video_translation_does_not_retry_timeouts():
+    service, calls = make_service([
+        httpx.ReadTimeout("primary timeout"),
+        httpx.ReadTimeout("fallback timeout"),
+    ])
+
+    with pytest.raises(GeminiTimeoutError):
+        service.transcribe_and_translate_video(
+            b"video", "video/mp4", "English", "French"
+        )
+
+    assert len(calls["requests"]) == 2
 
 
 def test_audio_rejects_invalid_provider_json():
